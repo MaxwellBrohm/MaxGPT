@@ -1,0 +1,26 @@
+# TAMU ACES settings. Copy to slurm/env.sh (not tracked by git) and edit the lines marked EDIT.
+# Every job script sources slurm/env.sh. Keep secrets out of it: put `export HF_TOKEN=...` in
+# ~/.bashrc on the cluster yourself.
+
+module purge
+module load WebProxy                         # compute nodes have no internet except through this proxy
+module load GCCcore/13.3.0 Python/3.12.3     # EDIT: any Python 3.10+ that `module spider Python` lists on ACES
+source "$SCRATCH/maxgpt-venv/bin/activate"   # EDIT if the virtual environment lives elsewhere (never in $HOME: 10 GB, 10,000 files)
+
+# Big files. The repository should sit in the allocation's 5 TB project space (/scratch/group/<project>/<you>),
+# not in $HOME and not in the 1 TB personal scratch. Keep the folder private: chmod 700 it once, because
+# the NVIDIA data may not be readable by anyone else.
+export MAXGPT_DATA="${MAXGPT_DATA:-$PWD/data}"
+export MAXGPT_SOURCES_ROOT="${MAXGPT_SOURCES_ROOT:-$PWD/data/sources}"
+export HF_HOME="${HF_HOME:-$PWD/.hf_cache}"          # the default cache is in $HOME and would fill it
+export PIP_CACHE_DIR="${PIP_CACHE_DIR:-$PWD/.pip_cache}"
+
+# The long run's data mix, and the data arm the proxy test compares it with.
+export MAXGPT_MIX="${MAXGPT_MIX:-pretrain-nemotron}"
+export MAXGPT_ARM_MIXES="${MAXGPT_ARM_MIXES:-plainmix=pretrain}"
+
+export MAXGPT_RUN="${MAXGPT_RUN:-runs/pretrain}"
+export MAXGPT_CONFIG="${MAXGPT_CONFIG:-configs/ultra_h100.yaml}"
+export MAXGPT_GPUS="${MAXGPT_GPUS:-4}"
+export PYTHONUNBUFFERED=1
+# If Hugging Face downloads stall behind the proxy, try:  export HF_HUB_DISABLE_XET=1

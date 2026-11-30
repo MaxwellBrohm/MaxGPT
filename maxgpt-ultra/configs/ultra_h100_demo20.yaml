@@ -1,0 +1,14 @@
+# The presentation branch, option B: a copy of the main run's 15B-token checkpoint
+# (checkpoints/milestone_00014304.pt), given its own decay to zero over the next 5B tokens.
+# Result: a true 20B-token model (15B at the constant rate + 5B of decay), ready about 7 hours sooner
+# than option A because the branch can run beside the main run instead of after it.
+#   19,073 steps in all; decay from step 14,304 (int(19,073 x 0.75)); 4,769 decay steps.
+extends: ultra_h100.yaml
+name: maxgpt-ultra-demo20
+train:
+  total_tokens: 2.0e10
+  decay_frac: 0.25
+  decay_shape: linear
+  milestone_tokens: 0
+  keep_decay_start: false
+  decay_weights_every: 1000

@@ -12,8 +12,9 @@ The rule (docs/research_2026-11-18_restart.md section 7):
   * a change is ADOPTED only if its final held-out loss beats the baseline mean by more than 2 noise
     floors AND its benchmark average is not more than 2 baseline standard deviations below the
     baseline's (a floor of 0.005 on that too);
-  * the data arm (`oldmix`) trains on other data, so its held-out loss is not comparable: it is judged
-    on the benchmark average alone, and the NEW mix is confirmed if the old one is not clearly better;
+  * a data arm (`plainmix`, `oldmix`) trains on other data, so its held-out loss is not comparable: it
+    is judged on the benchmark average alone, and the planned mix (the one the baseline runs on) is
+    confirmed unless the other mix is clearly better;
   * with fewer than three baseline seeds nothing is adopted.
 "Final held-out loss" is the mean of the last three evaluations, as in the September A/B.
 Standard library only.
@@ -29,7 +30,7 @@ import statistics
 import sys
 
 LOSS_FLOOR, SUITE_FLOOR, K = 0.001, 0.005, 2.0
-SUITE_ONLY = {"oldmix"}                      # arms whose held-out loss is on different data
+SUITE_ONLY = {"oldmix", "plainmix"}          # data arms: their held-out loss is on different data
 
 
 def final_val_loss(metrics_path: str, last: int = 3) -> float | None:
@@ -117,7 +118,7 @@ def main() -> None:
     b = v["baseline"]
     print(f"baseline: {b['seeds']} seed(s), final held-out loss {b['losses']}, benchmark average {b['suites']}")
     for arm, d in v["arms"].items():
-        note = " (data arm: here ADOPT would mean the OLD mix is better)" if arm in SUITE_ONLY else ""
+        note = " (data arm: here ADOPT would mean this OTHER mix beats the planned one)" if arm in SUITE_ONLY else ""
         print(f"  {arm:<18} {'ADOPT' if d['adopt'] else 'keep the baseline':<18} {d['why']}{note}")
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:

@@ -1,0 +1,9 @@
+# Proxy arm: a higher learning rate. Two independent sweeps at 1B (arXiv 2605.10797 and the sweep it
+# takes from 2509.02046) put plain Muon's optimum near 2e-3 with divergence at 3e-3, well above the
+# 3e-4 used here. Weight decay is scaled down so that lr x weight_decay stays at 3e-5: 0.1 at a
+# higher rate is the setting that hurt at 1B or more in both of those papers and in 2611.17876.
+extends: base.yaml
+name: ultra-proxy-lr-1e-3
+train:
+  lr: 1.0e-3
+  weight_decay: 0.03

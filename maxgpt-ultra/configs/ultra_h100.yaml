@@ -31,6 +31,8 @@ train:
   loss_chunk: 2048
   milestone_tokens: 5.0e9     # a permanent full checkpoint every 5B tokens (far rollback points; about 15 GB each)
   keep_decay_start: true      # and one at the last constant-rate step: checkpoints/decay_start.pt
+  weights_every: 250          # a weights-only snapshot every 250 steps (about 262M tokens), the last 20 kept (88 GB):
+  weights_keep: 20            # what scripts/merge_weights.py averages into a usable model at any point of the run
   grad_alert_factor: 10.0     # log a sustained 10x rise of the gradient norm over its floor
   grad_halt_factor: 100.0     # stop cleanly on a sustained 100x rise (writes GRAD_HALT; see NAIRR.md)
   anneal:

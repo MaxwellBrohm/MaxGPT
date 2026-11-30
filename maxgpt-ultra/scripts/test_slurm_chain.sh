@@ -20,6 +20,7 @@ echo "$all" > "$out/ARGS"
 [ -e "$stop" ] && echo "stale" >> "$out/STALE_STOP_SEEN"
 case "${FAKE_MODE:-finish}" in
     finish) echo '{"step": 5, "total_steps": 5}' > "$out/DONE"; exit 0;;
+    paused) echo '{"step": 7, "pause_at_step": 7}' > "$out/PAUSED"; exit 0;;
     halt)   echo '{"event": "grad_halt"}' > "$out/GRAD_HALT"; exit 0;;
     crash)  exit 7;;
     pause)  for _ in $(seq 1 200); do [ -e "$stop" ] && exit 0; sleep 0.1; done; exit 9;;
@@ -77,6 +78,36 @@ has r8b "--data /big/store/shards_train"; has r8b "--eval-data /big/store/shards
 mkdir -p "$T/r8c"; runwith r8c MAXGPT_DATA=/big/store MAXGPT_TRAIN_SHARDS=p/train MAXGPT_VAL_SHARDS=p/val MAXGPT_ANNEAL_SHARDS=p/anneal MAXGPT_EVAL_EVERY=50 MAXGPT_SUITE_EVERY=100
 has r8c "--data p/train"; has r8c "--eval-data p/val"; has r8c "--anneal-data p/anneal"; has r8c "--eval-every 50"; has r8c "--suite-every 100"
 grep -q "decay phase p/anneal" "$T/r8c.log" || fail "the link's log should name the shard folders it used: $(cat "$T/r8c.log")"
+
+echo "[9] a pause on purpose: the step reaches the trainer, a paused run reports it, and later links do nothing"
+lacks() { grep -q -F -- "$2" "$T/$1/ARGS" && fail "$1: '$2' must not be in the trainer's arguments, got:$(cat "$T/$1/ARGS")"; return 0; }
+lacks r8a "--pause-at-step"
+mkdir -p "$T/r9a"; ( cd "$T" && export MAXGPT_ROOT="$T" MAXGPT_RUN=r9a MAXGPT_LAUNCH="$T/fake_launch.sh" FAKE_MODE=paused MAXGPT_PAUSE_AT_STEP=7 && bash "$SCRIPT" ) > "$T/r9a.log" 2>&1; rc=$?
+[ $rc -eq 0 ] && grep -q "paused on purpose" "$T/r9a.log" || fail "pause: rc=$rc $(cat "$T/r9a.log")"
+has r9a "--pause-at-step 7"
+rm -f "$T/r9a/LAUNCHED"; run r9a finish; rc=$?
+[ $rc -eq 0 ] && [ ! -f "$T/r9a/LAUNCHED" ] && [ ! -f "$T/r9a/DONE" ] && grep -q "stopped on purpose" "$T/r9a.log" || fail "a link after the pause must not train: rc=$rc $(ls "$T/r9a") $(cat "$T/r9a.log")"
+rm -f "$T/r9a/PAUSED"; run r9a finish; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r9a/LAUNCHED" ] && [ -f "$T/r9a/DONE" ] || fail "with PAUSED deleted the run must continue: rc=$rc $(ls "$T/r9a")"
+mkdir -p "$T/r9b"; echo '{"step": 7}' > "$T/r9b/PAUSED"; run r9b crash; rc=$?
+[ $rc -eq 0 ] && [ ! -f "$T/r9b/LAUNCHED" ] || fail "PAUSED must be checked before the trainer starts: rc=$rc"
+
+echo "[10] the ACES header script hands over to the same logic, and the time-limit signal still reaches it"
+REPO="$PWD"; WRAP="$PWD/slurm/aces/pretrain.sbatch"
+mkdir -p "$T/r10a"; ( cd "$T" && export SLURM_SUBMIT_DIR="$REPO" MAXGPT_ROOT="$T" MAXGPT_RUN=r10a MAXGPT_LAUNCH="$T/fake_launch.sh" FAKE_MODE=finish && bash "$WRAP" ) > "$T/r10a.log" 2>&1; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r10a/DONE" ] && grep -q "pretraining finished" "$T/r10a.log" || fail "aces finish: rc=$rc $(cat "$T/r10a.log")"
+mkdir -p "$T/r10b"
+( cd "$T" && SLURM_SUBMIT_DIR="$REPO" MAXGPT_ROOT="$T" MAXGPT_RUN=r10b MAXGPT_LAUNCH="$T/fake_launch.sh" FAKE_MODE=pause exec bash "$WRAP" ) > "$T/r10b.log" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do [ -f "$T/r10b/LAUNCHED" ] && break; sleep 0.1; done
+[ -f "$T/r10b/LAUNCHED" ] || fail "aces: the trainer never started: $(cat "$T/r10b.log")"
+sleep 0.5
+kill -USR1 "$pid"; wait "$pid"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r10b/STOP" ] && grep -q "next queued link resumes" "$T/r10b.log" || fail "aces usr1: rc=$rc $(cat "$T/r10b.log")"
+for f in slurm/aces/*.sbatch; do
+    tail -n 1 "$f" | grep -q '^exec bash "\${SLURM_SUBMIT_DIR:-\$PWD}/slurm/' || fail "$f must end by exec-ing its generic script"
+    gen="slurm/$(tail -n 1 "$f" | sed 's|.*/slurm/||; s|"$||')"; [ -f "$gen" ] || fail "$f points at $gen, which does not exist"
+done
 
 rm -rf "$T"
 echo "ALL CHECKS PASSED"

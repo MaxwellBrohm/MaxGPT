@@ -328,6 +328,159 @@ def main() -> None:
     assert top == 0.0 and json.load(open(os.path.join(out11b, "ANNEAL_MISSING")))["shards"] == "/tmp/maxgpt_no_such_anneal_shards"
     print("  with the flag the run blends the moved shards at 40% and finishes; without it the config's missing path stops it ✓")
 
+    print("\n[12] a pause on purpose: an absolute step, a PAUSED marker, and the same run continues later bit for bit")
+
+    def make(out, cfg=None, wipe=False):
+        if wipe:
+            shutil.rmtree(out, ignore_errors=True)
+        torch.manual_seed(0)                              # the same initial weights for every fresh run
+        return Trainer(MaxGPTUltra(cfg7), PackedShardDataset(SHARDS, 16), cfg or tcfg, device="cpu", out_dir=out, seed=0)
+
+    ref12 = make(OUT + "_ref", wipe=True)
+    ref12.train()                                         # 20 steps, never interrupted
+    ref_w = {k: v.clone() for k, v in ref12.model.state_dict().items()}
+    out12 = OUT + "_pause"
+    p12 = make(out12, wipe=True)
+    p12.train(pause_at_step=10)
+    paused = json.load(open(os.path.join(out12, "PAUSED")))
+    assert p12.step == 10 and paused == {"step": 10, "pause_at_step": 10, "total_steps": 20}, (p12.step, paused)
+    assert not os.path.exists(os.path.join(out12, "DONE"))
+    ms12 = os.path.join(out12, "checkpoints", "milestone_00000010.pt")
+    assert os.path.exists(ms12), "the pause step is a milestone here, so its permanent checkpoint must exist"
+    for stale in (10, 7):                                 # the same pause again, or one already behind us: no more steps
+        again = make(out12)
+        assert again.resume_if_available() and again.step == 10
+        again.train(pause_at_step=stale)
+        assert again.step == 10, f"a restart with pause_at_step={stale} trained on to step {again.step}"
+    part = make(out12)                                    # a pause is absolute, not "N more steps"
+    assert part.resume_if_available()
+    part.train(pause_at_step=13)
+    assert part.step == 13 and json.load(open(os.path.join(out12, "PAUSED")))["step"] == 13
+    os.remove(os.path.join(out12, "PAUSED"))
+    rest = make(out12)
+    assert rest.resume_if_available() and rest.step == 13
+    rest.train()
+    assert rest.step == 20 and os.path.exists(os.path.join(out12, "DONE")) and not os.path.exists(os.path.join(out12, "PAUSED"))
+    worst = max(float((rest.model.state_dict()[k] - v).abs().max()) for k, v in ref_w.items())
+    assert worst == 0.0, f"pausing and continuing changed the model (largest weight difference {worst:g})"
+    cli12 = OUT + "_cli_pause"                              # and through the real entry point, as the job script calls it
+    launch(cli12, "--anneal-data", anneal11, "--pause-at-step", "6")
+    assert json.load(open(os.path.join(cli12, "PAUSED")))["step"] == 6 and not os.path.exists(os.path.join(cli12, "DONE"))
+    print("  stopped at step 10, then 13, each with PAUSED; restarts with a stale pause did nothing; continued to 20 identical to an uninterrupted run ✓")
+
+    print("\n[13] the demo branch: a real copy gets its own decay, and the main run's checkpoint is never touched")
+    from scripts.branch_run import branch, check_branch, seal, sha256_file
+    mcfg13 = dict(vars(cfg7))
+    tb13 = {**tcfg, "total_tokens": tps * 14, "decay_frac": 0.25, "milestone_tokens": 0, "keep_decay_start": False}
+    assert check_branch(10, mcfg13, tcfg, mcfg13, tb13)["decay_start_step"] == 10
+
+    def refuses(fn, kind, needle):
+        try:
+            fn()
+        except kind as e:
+            assert needle in str(e), (needle, str(e))
+            return True
+        return False
+
+    assert refuses(lambda: check_branch(10, mcfg13, tcfg, mcfg13, {**tb13, "total_tokens": tps * 20, "decay_frac": 0.2}),
+                   ValueError, "must be equal"), "a branch whose decay starts elsewhere must be refused"
+    assert refuses(lambda: check_branch(10, mcfg13, tcfg, mcfg13, {**tb13, "grad_accum": 2}), ValueError, "tokens per step differ")
+    assert refuses(lambda: check_branch(10, mcfg13, tcfg, {**mcfg13, "n_layers": 3}, tb13), ValueError, "different model")
+    assert refuses(lambda: check_branch(10, mcfg13, tcfg, mcfg13, {**tb13, "lr": 2e-3}), ValueError, "train.lr differs")
+    assert refuses(lambda: check_branch(18, mcfg13, tcfg, mcfg13, {**tb13, "total_tokens": tps * 24}), ValueError, "already inside")
+    main_files = sorted(os.listdir(os.path.join(out12, "checkpoints")))
+    before13 = sha256_file(ms12)
+    out13 = OUT + "_branch"
+    shutil.rmtree(out13, ignore_errors=True)
+    info13 = branch(ms12, out13, mcfg13, tb13, "tiny")
+    copy13 = os.path.join(out13, "checkpoints", "ckpt_00000010.pt")
+    assert os.stat(copy13).st_ino != os.stat(ms12).st_ino, "the branch must be a real copy, not another name for the same file"
+    assert info13["source_sha256"] == before13 and info13["source_step"] == 10 and info13["decay_steps"] == 4, info13
+    assert json.load(open(os.path.join(out13, "checkpoints", "latest.json"))) == {"path": "ckpt_00000010.pt", "step": 10}
+    assert not os.access(ms12, os.W_OK), "the source checkpoint should be sealed read-only"
+    rows13 = [json.loads(l) for l in open(os.path.join(out13, "metrics.jsonl"))]
+    assert rows13 and max(r["step"] for r in rows13) == 10, "the branch's history must stop at the branch point"
+    assert max(json.loads(l)["step"] for l in open(os.path.join(out12, "metrics.jsonl"))) == 20      # the main run had gone on
+    b13 = make(out13, cfg=tb13)
+    assert b13.resume_if_available() and b13.step == 10 and b13.decay_start_step == 10 and b13.total_steps == 14
+    b13.train()
+    assert b13.step == 14 and os.path.exists(os.path.join(out13, "DONE"))
+    lrs13 = [r["lr"] for r in (json.loads(l) for l in open(os.path.join(out13, "metrics.jsonl")))
+             if r.get("step", 0) > 10 and "lr" in r and not r.get("event")]
+    # the first branch step runs at the main run's rate (no jump at the branch point), then it only falls
+    assert len(lrs13) == 4 and abs(lrs13[0] - 1e-3) < 1e-12 and abs(lrs13[-1] - 1e-3 / 3) < 1e-12, lrs13
+    assert all(a >= b for a, b in zip(lrs13, lrs13[1:])) and lrs13[-1] < lrs13[-2] < lrs13[0], f"not a decay: {lrs13}"
+    assert sha256_file(ms12) == before13 == seal(ms12), "the main run's checkpoint changed"
+    assert sorted(os.listdir(os.path.join(out12, "checkpoints"))) == sorted(main_files + ["milestone_00000010.pt.sha256"])
+    assert refuses(lambda: branch(ms12, out13, mcfg13, tb13), FileExistsError, "already holds a run")
+    assert refuses(lambda: branch(ms12, os.path.join(out12, "side"), mcfg13, tb13), ValueError, "outside the run")
+    hurt = os.path.join(d, "hurt.pt")
+    shutil.copyfile(ms12, hurt)
+    shutil.copyfile(ms12 + ".sha256", hurt + ".sha256")
+    with open(hurt, "r+b") as f:
+        f.seek(os.path.getsize(hurt) // 2)
+        byte = f.read(1)
+        f.seek(-1, 1)
+        f.write(bytes([byte[0] ^ 0xFF]))
+    assert refuses(lambda: seal(hurt), RuntimeError, "CHANGED"), "a checkpoint that changed after sealing must be caught"
+    print(f"  branched at step 10, decayed 1e-3 to {lrs13[-1]:g} over 4 steps and finished; source hash unchanged, sealed, never rewritten ✓")
+
+    print("\n[14] whole-run weight snapshots, and averaging them into one model")
+    from scripts.merge_weights import snapshots, pick, merge_weights_for, merge
+    out14 = OUT + "_snap"
+    snap_cfg = {**tcfg, "weights_every": 2, "weights_keep": 5, "decay_weights_every": 0, "milestone_tokens": 0}
+    make(out14, cfg=snap_cfg, wipe=True).train(pause_at_step=12)
+    snaps14 = snapshots(out14)
+    assert [s for s, _ in snaps14] == [4, 6, 8, 10, 12], f"every 2nd step, the last 5 kept: {[s for s, _ in snaps14]}"
+    quiet14 = OUT + "_nosnap"
+    make(quiet14, cfg={**snap_cfg, "weights_every": 0}, wipe=True).train(pause_at_step=12)
+    assert snapshots(quiet14) == [], "no snapshots unless asked for"
+    assert [s for s, _ in pick(snaps14, 12, 6)] == [8, 10, 12] and [s for s, _ in pick(snaps14, 10, 4)] == [8, 10]
+    assert merge_weights_for(4) == [0.25] * 4
+    w14 = merge_weights_for(4, "1-sqrt")
+    assert abs(sum(w14) - 1.0) < 1e-12 and w14[0] > w14[1] > w14[2] > w14[3], w14
+    last3 = [p for _, p in snaps14[-3:]]
+    sds14 = [torch.load(p, map_location="cpu", weights_only=False)["model"] for p in last3]
+    key14 = "tok_emb.weight"
+    mean14 = merge(last3, [1 / 3] * 3)
+    want14 = (sds14[0][key14].double() + sds14[1][key14].double() + sds14[2][key14].double()) / 3
+    assert mean14[key14].dtype == sds14[0][key14].dtype and float((mean14[key14].double() - want14).abs().max()) < 1e-7
+    assert not torch.equal(mean14[key14], sds14[2][key14]), "the average must differ from the newest snapshot"
+    skew14 = merge(last3, [0.0, 0.0, 1.0])
+    assert all(torch.equal(skew14[k], sds14[2][k]) for k in skew14), "all the weight on the newest snapshot must give back that snapshot"
+    assert set(mean14) == set(sds14[0]) and MaxGPTUltra(cfg7).load_state_dict(mean14) is not None
+
+    def cli14(*args):
+        return subprocess.run([sys.executable, os.path.join(root, "scripts", "merge_weights.py"), "--run", out14, "--upto", "12", *args],
+                              cwd=root, capture_output=True, text=True, timeout=300)
+
+    m14 = os.path.join(d, "merged14.pt")
+    r14 = cli14("--window-steps", "6", "--min-count", "3", "--out", m14)
+    assert r14.returncode == 0, r14.stdout + r14.stderr
+    file14 = torch.load(m14, map_location="cpu", weights_only=False)
+    assert file14["merged_from"] == [8, 10, 12] and file14["step"] == 12 and torch.equal(file14["model"][key14], mean14[key14])
+    r14 = cli14("--window-steps", "6", "--out", os.path.join(d, "short14.pt"))
+    assert r14.returncode != 0 and "only 3 snapshot" in r14.stdout + r14.stderr and not os.path.exists(os.path.join(d, "short14.pt"))
+    r14 = cli14("--window-steps", "6", "--min-count", "3", "--out", os.path.join(out14, "checkpoints", "merged.pt"))
+    assert r14.returncode != 0 and "outside the run" in r14.stdout + r14.stderr
+    r14 = cli14("--window-steps", "4,10", "--min-count", "2", "--out-dir", os.path.join(d, "many14"))
+    assert r14.returncode == 0 and sorted(os.listdir(os.path.join(d, "many14"))) == ["merged_00000004.pt", "merged_00000010.pt"], r14.stdout + r14.stderr
+    assert sorted(os.path.basename(p) for _, p in snapshots(out14)) == [f"weights_{s:08d}.pt" for s in (4, 6, 8, 10, 12)], "merging must not touch the run"
+    from scripts.eval_loss import score
+    from eval.harness import eval_perplexity
+    raw14 = os.path.join(d, "untrained14.pt")
+    torch.manual_seed(123)
+    torch.save({"model": MaxGPTUltra(cfg7).state_dict(), "step": 0}, raw14)
+    rows14 = score(cfg11, SHARDS, [raw14, m14, snaps14[-1][1]], "cpu", batches=4, batch_size=4)
+    assert [p for _, p in rows14][-1] == raw14 and rows14[0][0] <= rows14[1][0] < rows14[2][0] - 0.05, rows14
+    one14 = MaxGPTUltra(cfg7)
+    one14.load_state_dict(file14["model"])
+    with torch.no_grad():
+        direct14 = eval_perplexity(one14, PackedShardDataset(SHARDS, 16), n_batches=4, batch_size=4)["val_loss"]
+    assert abs(dict((p, l) for l, p in rows14)[m14] - direct14) < 1e-6, "the comparison script must score the file it was given"
+    print(f"  snapshots at steps 4 to 12 (last 5 kept); the mean of 3 matches by hand; refuses too few, refuses to write into the run;"
+          f" held-out loss ranks trained ({rows14[0][0]:.3f}) ahead of untrained ({rows14[-1][0]:.3f}) ✓")
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)

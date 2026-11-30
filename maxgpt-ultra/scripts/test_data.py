@@ -530,6 +530,41 @@ def main() -> None:
     assert "[prepare] training" not in text15, "the build must stop at the size check, before it opens any source"
     print("  no record: strict refuses; record: exactly its files are read; lost, cut or short downloads stop the build ✓")
 
+    print("\n[16] training may start before the build ends: the first shard is validation and the list only grows")
+    from scripts.holdout_shard import holdout
+    b16 = SHARDS + "_grow"
+    tr16, va16 = b16 + "_train", b16 + "_val"
+    for p16 in (b16, tr16, va16, va16 + "_b"):
+        shutil.rmtree(p16, ignore_errors=True)
+    try:
+        build9(b16, CrashingStream(spec8, seed=0, crash_after=3000))
+        raise AssertionError("the simulated crash did not fire")
+    except RuntimeError:
+        pass
+    done16 = _json.load(open(os.path.join(b16, "progress.json")))["shards"]
+    assert len(done16) >= 4 and not os.path.exists(os.path.join(b16, "meta.json")), len(done16)
+    assert refused(lambda: holdout(b16, tr16, va16), FileNotFoundError, "has not finished")
+    assert refused(lambda: holdout(b16, tr16, va16, from_progress=True), ValueError, "--val-first")
+    t16, v16 = holdout(b16, tr16, va16, val_first=True, from_progress=True)
+    assert [s["name"] for s in v16["shards"]] == [done16[0]["name"]], v16["shards"]
+    assert [s["name"] for s in t16["shards"]] == [s["name"] for s in done16[1:]] and t16.get("partial") is True
+    part16 = PackedShardDataset(tr16, 16)
+    for _ in range(7):
+        part16.next_batch(4)
+    state16, probe16 = part16.state_dict(), part16._read(part16.pos, 200).copy()
+    whole_meta16 = build9(b16, MixedStream(spec8, seed=0))             # the build resumes and finishes
+    t16b, v16b = holdout(b16, tr16, va16, val_first=True)               # the same split again, on the finished build
+    assert len(t16b["shards"]) > len(t16["shards"]) and t16b["shards"][:len(t16["shards"])] == t16["shards"]
+    assert v16b["shards"] == v16["shards"] and not t16b.get("partial")
+    assert t16b["total_tokens"] + v16b["total_tokens"] == whole_meta16["total_tokens"]
+    whole16 = PackedShardDataset(tr16, 16)
+    whole16.load_state_dict(state16)
+    assert whole16.pos == part16.pos and np.array_equal(whole16._read(whole16.pos, 200), probe16), \
+        "a run resumed on the grown training set must read the same tokens at its saved position"
+    assert refused(lambda: holdout(b16, tr16, va16), ValueError, "must never change"), "switching to the last shard must be refused"
+    assert refused(lambda: holdout(b16, tr16, va16 + "_b", n_val=2, val_first=True), ValueError, "saved position")
+    print(f"  split at {len(done16)} finished shards, then at {len(whole_meta16['shards'])}: validation unchanged, training list only grew, same tokens at the saved position ✓")
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)

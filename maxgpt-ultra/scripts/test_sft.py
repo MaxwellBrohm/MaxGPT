@@ -141,6 +141,24 @@ def main() -> None:
     assert len(th) == 1 and [m["role"] for m in th[0]["messages"]] == ["user", "assistant"], th
     print("  trailing prompt trimmed; thread with a blank reply dropped ✓")
 
+    print("\n[9] the fine-tuning schedule: old defaults kept, and a constant-rate base can ask for a long decay")
+    import argparse
+    from scripts.sft import sft_train_config
+    ns = lambda **k: argparse.Namespace(**{"lr": 2e-5, "warmup_frac": 0.03, "decay_frac": 0.1, "decay_shape": "cosine", **k})
+    c9 = sft_train_config(ns(), 8, 4, 1_000_000, "normuon", {"cautious_wd": True, "muon_momentum": 0.9})
+    assert (c9["warmup_tokens"], c9["decay_frac"], c9["decay_shape"], c9["lr"]) == (30_000, 0.1, "cosine", 2e-5), c9
+    assert (c9["micro_batch"], c9["grad_accum"], c9["total_tokens"], c9["optimizer"]) == (8, 4, 1_000_000, "normuon")
+    assert c9["cautious_wd"] is True and c9["muon_momentum"] == 0.9 and c9["keep_decay_start"] is False
+    c9b = sft_train_config(ns(lr=2e-4, warmup_frac=0.0, decay_frac=0.5, decay_shape="linear"), 8, 4, 1_000_000, "normuon", {})
+    assert (c9b["warmup_tokens"], c9b["decay_frac"], c9b["decay_shape"], c9b["lr"]) == (0, 0.5, "linear", 2e-4), c9b
+    for bad in (dict(decay_frac=0.0), dict(decay_frac=1.2), dict(warmup_frac=0.7, decay_frac=0.5), dict(warmup_frac=-0.1)):
+        try:
+            sft_train_config(ns(**bad), 8, 4, 1_000_000, "adamw", {})
+            raise AssertionError(f"accepted an impossible schedule: {bad}")
+        except ValueError:
+            pass
+    print("  3% warmup and a 10% cosine decay by default; 0 / 50% / linear when asked; impossible fractions refused ✓")
+
     print("\n[3] model learns the assistant replies")
     ds = SFTDataset(EXAMPLES, tok, seq_len=24)
     tcfg = {"micro_batch": 8, "grad_accum": 1, "total_tokens": 24 * 8 * 200,

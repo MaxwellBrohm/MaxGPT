@@ -211,6 +211,11 @@ class Trainer:
         # every `decay_weights_every` steps once the decay has started, keep the last `decay_weights_keep`
         self.decay_weights_every = int(tcfg.get("decay_weights_every", 2000))
         self.decay_weights_keep = int(tcfg.get("decay_weights_keep", 12))
+        # The same weights-only snapshots at ANY point of the run, every `weights_every` steps (0 = off),
+        # keeping the last `weights_keep`. They are what scripts/merge_weights.py averages to turn a
+        # constant-rate checkpoint into a usable model without a decay run.
+        self.weights_every = int(tcfg.get("weights_every", 0))
+        self.weights_keep = int(tcfg.get("weights_keep", 20))
         self._last_weights_step = -1
         self.eval_every = int(tcfg.get("eval_every", 0))
         # Duty cycle: the share of wall time the cards may work. 0.6 means every step is followed by
@@ -544,8 +549,15 @@ class Trainer:
         return duty
 
     # --- main loop ---
-    def train(self, max_steps: int | None = None) -> None:
+    def train(self, max_steps: int | None = None, pause_at_step: int | None = None) -> None:
+        """max_steps: at most this many MORE steps (testing). pause_at_step: an ABSOLUTE step to stop
+        at on purpose, the same place however often the run is restarted on the way. A run that stops
+        there leaves a PAUSED marker so a job chain does not carry on past it; the schedule is
+        untouched, so removing the marker and running without the pause continues the same run."""
         target = self.total_steps if max_steps is None else min(self.total_steps, self.step + max_steps)
+        pause_at = int(pause_at_step) if pause_at_step else None
+        if pause_at is not None:
+            target = min(target, max(pause_at, self.step))
         self._t0 = time.time()
         self._log({"step": self.step, "event": "meta", "total_steps": self.total_steps,
                    "tokens_per_step": self.tokens_per_step})
@@ -603,6 +615,12 @@ class Trainer:
         if self.is_main and self.step >= self.total_steps:                # tells a job chain there is nothing left to do
             with open(os.path.join(self.out_dir, "DONE"), "w", encoding="utf-8") as f:
                 json.dump({"step": int(self.step), "total_steps": int(self.total_steps)}, f)
+        elif self.is_main and pause_at is not None and self.step >= pause_at:
+            self._log({"step": self.step, "event": "paused_at", "pause_at_step": pause_at})
+            with open(os.path.join(self.out_dir, "PAUSED"), "w", encoding="utf-8") as f:
+                json.dump({"step": int(self.step), "pause_at_step": pause_at, "total_steps": int(self.total_steps)}, f)
+            print(f"[train] PAUSED on purpose at step {self.step:,} of {self.total_steps:,}. Delete PAUSED and run "
+                  f"without the pause to continue this same run.", flush=True)
 
     def _watch_gradients(self, rec: dict) -> None:
         """Feed this step's gradient norm to the watch; log an alert, or stop cleanly on a halt."""
@@ -637,11 +655,14 @@ class Trainer:
                 self.ckpt.keep_copy(name)
 
     def _maybe_save_weights(self, force: bool = False) -> None:
-        """Rank 0 writes a weights-only snapshot on the decay-phase cadence (and at the very end)."""
-        if not self.is_main or self.decay_weights_every <= 0:
+        """Rank 0 writes a weights-only snapshot on the decay-phase cadence, on the whole-run cadence
+        (`weights_every`), and at the very end."""
+        if not self.is_main or (self.decay_weights_every <= 0 and self.weights_every <= 0):
             return
         decay_start = int(self.total_steps * (1.0 - self.decay_frac))
-        due = self.step >= decay_start and self.step % self.decay_weights_every == 0
+        due = self.decay_weights_every > 0 and self.step >= decay_start and self.step % self.decay_weights_every == 0
+        due = due or (self.weights_every > 0 and self.step % self.weights_every == 0)
         if (due or force) and self.step != self._last_weights_step and self.step > 0:
-            self.ckpt.save_weights(self.model, self.step, keep=self.decay_weights_keep)
+            keep = self.weights_keep if self.weights_every > 0 else self.decay_weights_keep
+            self.ckpt.save_weights(self.model, self.step, keep=keep)
             self._last_weights_step = self.step

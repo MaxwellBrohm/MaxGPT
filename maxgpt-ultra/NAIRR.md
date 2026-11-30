@@ -3,6 +3,10 @@
 The November 2026 restart: Ultra trained from scratch on one 4x H100 80GB node. Why each choice was
 made is in `docs/research_2026-11-18_restart.md`; this file is the procedure.
 
+**30 Nov 2026: the run now starts on the class allocation at TAMU ACES, not on a NAIRR award. The
+procedure for that system, its budget and the 20B-token pause are in `ACES.md`.** This file stays as
+the reference for Anvil and for the steps both systems share (launch test, chain behaviour, gradient watch).
+
 **Status: written before the award. Nothing here has run on the cluster.** The code is tested on
 CPU (see "Tests"), the datasets were opened live from a laptop, and the system facts were read from
 the official pages on 2026-11-18. Throughput, queue behaviour and the points under "Unknown until
@@ -134,7 +138,7 @@ before a release, and list the training data in the model card.
 ## 3 and 5. Proxy A/B and its verdict
 
 ```bash
-sbatch -A <allocation> slurm/proxy_ab.sbatch          # 8 single-GPU jobs, about 3 GPU-hours each
+sbatch -A <allocation> slurm/proxy_ab.sbatch          # 10 single-GPU jobs, about 3 GPU-hours each
 python scripts/proxy_verdict.py --runs runs/proxy --out runs/proxy/verdict.json
 ```
 
@@ -151,9 +155,11 @@ average intact. What to do with each verdict, in `configs/ultra_h100.yaml`:
 | `relu2` | `model.mlp: relu2`, `model.mlp_hidden: 8448` |
 | nothing | keep the file as it is |
 
-The old-data arm is optional (`--array=8`, after building shards with `--mix pretrain-2026-09` into
-`data/shards_proxy_old` and holding one out as `data/shards_proxy_old_val`). It is a check on the new
-mix, judged on benchmarks only.
+The data arms are optional (`--array=10-11`: `plainmix` and `oldmix`). Their shards are built by the
+data job when `MAXGPT_ARM_MIXES` names them, for example `"plainmix=pretrain oldmix=pretrain-2026-09"`,
+into `data/shards_proxy_<arm>_train` and `_val`. They are a check on the planned mix, judged on
+benchmarks only. Two more learning-rate arms (`lr_1e-3`, `lr_2e-3`) were added on 30 Nov; `ACES.md`
+says what each verdict changes.
 
 If the queue makes the A/B too slow to wait for, skip it and run the config as committed. Do not
 tune further on the proxy: settings tuned on a small model have been measured to hurt a larger one.

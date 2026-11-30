@@ -44,6 +44,8 @@ def main() -> None:
     ap.add_argument("--out", default="runs/ultra", help="output dir (checkpoints + metrics)")
     ap.add_argument("--device", default=None)
     ap.add_argument("--max-steps", type=int, default=None, help="optional cap (for testing)")
+    ap.add_argument("--pause-at-step", type=int, default=None,
+                    help="stop on purpose at this absolute step and leave a PAUSED marker (the run can continue later)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--stop-file", default=None, help="if this file appears, checkpoint and exit (GUI pause)")
     ap.add_argument("--eval-data", default=None, help="held-out shard dir for periodic val perplexity")
@@ -119,7 +121,7 @@ def main() -> None:
         print(f"[train] device={device} gpus={dinfo['world']} params={model.num_params()/1e6:.1f}M "
               f"total_steps={trainer.total_steps} tokens/step={trainer.tokens_per_step} "
               f"resumed={resumed} (from step {trainer.step})", flush=True)
-    trainer.train(max_steps=args.max_steps)
+    trainer.train(max_steps=args.max_steps, pause_at_step=args.pause_at_step)
     if D.is_main():
         print(f"[train] done at step {trainer.step}; checkpoints + metrics in {args.out}", flush=True)
     D.cleanup()

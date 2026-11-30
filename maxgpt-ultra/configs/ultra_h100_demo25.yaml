@@ -1,0 +1,15 @@
+# The presentation branch, option A: a copy of the main run's 20B-token checkpoint
+# (checkpoints/milestone_00019072.pt), given its own decay to zero over 5B more tokens.
+# Result: a 25B-token model (20B at the constant rate + 5B of decay). The main run is not touched and
+# later continues from the original file. Make the branch with scripts/branch_run.py, which refuses
+# unless this file's decay starts exactly at the checkpoint's step.
+#   23,841 steps in all; decay from step 19,072 (int(23,841 x 0.8)); 4,769 decay steps.
+extends: ultra_h100.yaml
+name: maxgpt-ultra-demo25
+train:
+  total_tokens: 2.5e10
+  decay_frac: 0.20
+  decay_shape: linear
+  milestone_tokens: 0         # a side run needs no far rollback points
+  keep_decay_start: false     # it starts AT its decay start; the source checkpoint is that file already
+  decay_weights_every: 1000   # weights-only snapshots through the decay, for averaging and for a fallback

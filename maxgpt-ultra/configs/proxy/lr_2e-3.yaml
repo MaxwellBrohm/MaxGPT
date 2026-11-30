@@ -1,0 +1,7 @@
+# Proxy arm: the top of the published range for Muon at 1B (see lr_1e-3.yaml). 3e-3 diverged there,
+# so this arm is the edge, not a candidate value: if it wins, the long run still takes 1e-3.
+extends: base.yaml
+name: ultra-proxy-lr-2e-3
+train:
+  lr: 2.0e-3
+  weight_decay: 0.015

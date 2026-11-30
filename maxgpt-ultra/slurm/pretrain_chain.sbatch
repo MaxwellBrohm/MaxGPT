@@ -61,6 +61,15 @@ if [ -f "$RUN/ANNEAL_MISSING" ]; then
     exit 3
 fi
 
+if [ -f "$RUN/PAUSED" ]; then
+    say "PAUSED is present ($(cat "$RUN/PAUSED")): the run was stopped on purpose at that step. Nothing to do."
+    say "To continue the same run: delete $RUN/PAUSED and submit without MAXGPT_PAUSE_AT_STEP (or with a later step)."
+    exit 0
+fi
+PAUSE="${MAXGPT_PAUSE_AT_STEP:-}"               # stop on purpose at this step, for example 19072 (20B tokens)
+PAUSE_ARGS=""
+[ -n "$PAUSE" ] && PAUSE_ARGS="--pause-at-step $PAUSE"
+
 STOP="$RUN/STOP"
 rm -f "$STOP"                                   # a stop request left over from the previous link
 trap 'say "time limit near: asking the trainer to checkpoint and stop"; touch "$STOP"' USR1
@@ -71,7 +80,7 @@ say "shards: train $TRAIN, validation $VAL, decay phase $ANNEAL; eval every $EVA
 $LAUNCH scripts/train.py --config "$CONFIG" \
     --data "$TRAIN" --eval-data "$VAL" --anneal-data "$ANNEAL" --eval-every "$EVAL_EVERY" \
     --tokenizer tokenizer/maxgpt-ultra.tokenizer.json --suite-dir data/bench --suite-every "$SUITE_EVERY" \
-    --out "$RUN" --stop-file "$STOP" &
+    --out "$RUN" --stop-file "$STOP" $PAUSE_ARGS &
 PID=$!
 RC=0
 while :; do                                     # `wait` returns early when a trapped signal arrives
@@ -90,6 +99,10 @@ fi
 if [ -f "$RUN/ANNEAL_MISSING" ]; then
     say "stopped at the decay start: the anneal shards are missing; see $RUN/ANNEAL_MISSING and NAIRR.md"
     exit 3
+fi
+if [ -f "$RUN/PAUSED" ] && [ "$RC" -eq 0 ]; then
+    say "paused on purpose ($(cat "$RUN/PAUSED")). Queued links will exit on their own. The checkpoint to branch from is in $RUN/checkpoints."
+    exit 0
 fi
 if [ "$RC" -ne 0 ]; then
     say "the trainer exited with code $RC before finishing. Check the log above; the next link will try to resume."

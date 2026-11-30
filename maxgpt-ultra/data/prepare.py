@@ -58,17 +58,22 @@ PRETRAIN_MIX = [
      "columns": ["text"], "fetch": "all", "weight": 0.05},
 ]
 
-# The same mix with NVIDIA's Nemotron-CC-v2 taking 30% of the tokens out of the web share. Best
-# independent result found (LAION / Juelich, 1.7B on 1T tokens: average 0.66 vs 0.57 DCLM and 0.56
-# FW-Edu), but the repository is GATED (manual approval, NVIDIA data agreement), so its config
-# names and text field below are UNVERIFIED: run scripts/probe_sources.py --mix pretrain-nemotron
-# once access exists, and fix them here before building.
+# The mix with NVIDIA's Nemotron-CC-v2 in the web share (28% of all tokens). Evidence, from the
+# November 2026 data sweep: at about 20B tokens it ties plain web text (Hugging Face's 1.2B study:
+# 13.54 against DCLM 13.77), and every measurement at 180B tokens or more favours it (NVIDIA at 8B
+# and 1T, an independent 1.7B at 1T, a 1.8B at 300B where the question-and-answer form scored best).
+# The blend NVIDIA measured as "high quality" is real pages plus Diverse-QA, so Diverse-QA gets more
+# than the rewrites; DCLM stays high because synthetic text costs the commonsense benchmarks it
+# supports. The repository is GATED (NVIDIA Data Agreement for Model Training: never pass the data
+# or shards built from it on). The three config names were checked against the public file listing
+# on 2026-11-23; the text field is still UNVERIFIED: run scripts/probe_sources.py --mix
+# pretrain-nemotron with an approved token before building.
 PRETRAIN_MIX_NEMOTRON = [
-    {"path": "nvidia/Nemotron-CC-v2", "name": "High-Quality", "label": "nemotron-hq", "text_field": "text", "weight": 0.16},
-    {"path": "nvidia/Nemotron-CC-v2", "name": "High-Quality-Synthetic", "label": "nemotron-hq-synth", "text_field": "text", "weight": 0.10},
-    {"path": "nvidia/Nemotron-CC-v2", "name": "Diverse-QA", "label": "nemotron-diverse-qa", "text_field": "text", "weight": 0.04},
-    {"path": "HuggingFaceTB/smollm-corpus", "name": "fineweb-edu-dedup", "text_field": "text", "weight": 0.28},
-    {"path": "mlfoundations/dclm-baseline-1.0-parquet", "label": "dclm-baseline", "text_field": "text", "weight": 0.14},
+    {"path": "HuggingFaceTB/smollm-corpus", "name": "fineweb-edu-dedup", "text_field": "text", "weight": 0.24},
+    {"path": "mlfoundations/dclm-baseline-1.0-parquet", "label": "dclm-baseline", "text_field": "text", "weight": 0.20},
+    {"path": "nvidia/Nemotron-CC-v2", "name": "High-Quality", "label": "nemotron-hq", "text_field": "text", "weight": 0.14},
+    {"path": "nvidia/Nemotron-CC-v2", "name": "Diverse-QA", "label": "nemotron-diverse-qa", "text_field": "text", "weight": 0.08},
+    {"path": "nvidia/Nemotron-CC-v2", "name": "High-Quality-Synthetic", "label": "nemotron-hq-synth", "text_field": "text", "weight": 0.06},
     {"path": "HuggingFaceTB/smollm-corpus", "name": "cosmopedia-v2", "text_field": "text", "weight": 0.03,
      "bytes_per_token": 6.0},
     {"path": "common-pile/stackv2_edu_filtered", "label": "stack-edu-code", "text_field": "text",

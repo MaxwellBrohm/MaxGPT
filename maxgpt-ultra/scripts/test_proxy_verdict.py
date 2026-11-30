@@ -58,12 +58,15 @@ def main() -> None:
     write_run(root, "peri_ln_s0", [3.1, 2.992, 2.990, 2.988], 0.401)
     write_run(root, "relu2_s0", [3.1, 3.001, 2.999, 3.000], 0.400)
     write_run(root, "oldmix_s0", [2.5, 2.4, 2.4, 2.4], 0.380)
+    write_run(root, "plainmix_s0", [2.0, 1.9, 1.9, 1.9], 0.420)        # a data arm that IS clearly better on benchmarks
+    write_run(root, "lr_1e-3_s0", [3.1, 2.99, 2.98, 2.97], 0.404)
     write_run(root, "lr_4.5e-4_s0", [3.1, 3.0, 3.0], None, done=False)
     runs = read_runs(root)
-    assert set(runs) == {"base", "peri_ln", "relu2", "oldmix", "lr_4.5e-4"} and len(runs["base"]) == 3, runs.keys()
+    assert set(runs) == {"base", "peri_ln", "relu2", "oldmix", "plainmix", "lr_1e-3", "lr_4.5e-4"} and len(runs["base"]) == 3, runs.keys()
     v = verdict(runs)
     got = {arm: d["adopt"] for arm, d in v["arms"].items()}
-    assert got == {"peri_ln": True, "relu2": False, "oldmix": False, "lr_4.5e-4": False}, got
+    assert got == {"peri_ln": True, "relu2": False, "oldmix": False, "plainmix": True, "lr_1e-3": True, "lr_4.5e-4": False}, got
+    assert "loss_gain" not in v["arms"]["plainmix"], "a data arm must be judged on benchmarks only, whatever its loss says"
     assert "not finished" in v["arms"]["lr_4.5e-4"]["why"]
     print("ALL CHECKS PASSED")
 

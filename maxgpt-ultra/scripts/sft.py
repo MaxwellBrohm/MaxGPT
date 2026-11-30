@@ -28,6 +28,21 @@ from train.checkpoint import load_checkpoint
 from train import dist as D
 
 
+def sft_train_config(args, micro_batch: int, grad_accum: int, total_tokens: int, optimizer: str, pretrain_cfg: dict) -> dict:
+    """The trainer settings for a fine-tuning run. The schedule is warmup, constant, decay to zero;
+    its three knobs come from the command line because the right ones depend on the base model."""
+    if not 0.0 <= args.warmup_frac < 1.0 or not 0.0 < args.decay_frac <= 1.0 or args.warmup_frac + args.decay_frac > 1.0:
+        raise ValueError(f"warmup {args.warmup_frac} and decay {args.decay_frac} must be fractions that fit in one run")
+    return {"micro_batch": micro_batch, "grad_accum": grad_accum,
+            "total_tokens": total_tokens, "warmup_tokens": int(args.warmup_frac * total_tokens),
+            "lr": args.lr, "decay_frac": args.decay_frac, "decay_shape": args.decay_shape, "z_loss": 0.0, "grad_clip": 1.0,
+            "autosave_minutes": 15, "log_every": 10, "keep_last_k": 2,
+            "grad_checkpointing": False, "optimizer_8bit": False, "milestone_tokens": 0, "keep_decay_start": False,
+            "optimizer": optimizer, "cautious_wd": pretrain_cfg.get("cautious_wd", False),
+            "muon_momentum": pretrain_cfg.get("muon_momentum", 0.95),
+            "compile": True, "eval_every": 200, "loss_chunk": 2048}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -46,6 +61,11 @@ def main() -> None:
     ap.add_argument("--replay-shards", default=None, help="pretraining shard dir to replay into SFT batches (data/shards_train)")
     ap.add_argument("--replay-frac", type=float, default=0.10, help="share of every batch that is replayed pretraining windows")
     ap.add_argument("--no-doc-mask", action="store_true", help="let packed conversations attend into each other (the old behaviour)")
+    ap.add_argument("--warmup-frac", type=float, default=0.03, help="share of the steps spent warming up")
+    ap.add_argument("--decay-frac", type=float, default=0.1,
+                    help="share of the steps spent decaying to zero at the end. 0.1 suits a base that was already decayed; "
+                         "a base taken from the constant-rate stretch (raw or merged) wants a higher --lr and about 0.5")
+    ap.add_argument("--decay-shape", default="cosine", help="cosine | linear | 1-sqrt")
     args = ap.parse_args()
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -78,13 +98,7 @@ def main() -> None:
     total_tokens = int(args.epochs * ds.n)
     _tr = load_yaml(args.config).get("train", {}) or {}
     _opt = (_tr.get("optimizer", "adamw") if args.optimizer == "config" else args.optimizer).lower()
-    tcfg = {"micro_batch": mb_per_rank, "grad_accum": ga_per_rank * world,
-            "total_tokens": total_tokens, "warmup_tokens": int(0.03 * total_tokens),
-            "lr": args.lr, "decay_frac": 0.1, "z_loss": 0.0, "grad_clip": 1.0,
-            "autosave_minutes": 15, "log_every": 10, "keep_last_k": 2,
-            "grad_checkpointing": False, "optimizer_8bit": False,
-            "optimizer": _opt, "cautious_wd": _tr.get("cautious_wd", False), "muon_momentum": _tr.get("muon_momentum", 0.95),
-            "compile": True, "eval_every": 200, "loss_chunk": 2048}
+    tcfg = sft_train_config(args, mb_per_rank, ga_per_rank * world, total_tokens, _opt, _tr)
 
     # chat-formatted sample prompts so the dashboard shows the assistant's replies improving
     from eval.harness import evaluate
