@@ -21,6 +21,6 @@ export MAXGPT_ARM_MIXES="${MAXGPT_ARM_MIXES:-plainmix=pretrain}"
 
 export MAXGPT_RUN="${MAXGPT_RUN:-runs/pretrain}"
 export MAXGPT_CONFIG="${MAXGPT_CONFIG:-configs/ultra_h100.yaml}"
-export MAXGPT_GPUS="${MAXGPT_GPUS:-4}"
+# MAXGPT_GPUS is not set here: a job uses the GPUs Slurm gave it (slurm/pretrain_chain.sbatch counts them).
 export PYTHONUNBUFFERED=1
 # If Hugging Face downloads stall behind the proxy, try:  export HF_HUB_DISABLE_XET=1

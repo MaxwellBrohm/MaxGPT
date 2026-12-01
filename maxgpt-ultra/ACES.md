@@ -4,8 +4,11 @@ The plan of 30 Nov 2026: start the real 100B-token run on the class's H100 alloc
 20B tokens, and show a chat-tuned copy of that checkpoint the week of 7 Dec. After the presentation
 the same run continues from the untouched checkpoint.
 
-**Status: written before any job has run. Nothing here has been executed on ACES.** Cluster facts
-were read from the HPRC and ACCESS pages on 29 Nov 2026. Speeds are estimates until the launch test.
+**Status, 1 Dec 2026, noon:** access works, the sources are downloaded (476 GB), the tokenizer and
+the proxy shards are built, and the first 35.3B tokens of the long run's shards exist (353 shards;
+the build was stopped there on purpose, see 5.1). **Nothing has run on an H100 yet**: the proxy runs,
+a one-card speed test and a four-card launch test are queued. Speeds are still estimates. The
+queue turned out to be the hard part; section 2a has the measurements and what they changed.
 The code is tested on CPU (see "Tests" in `NAIRR.md`, plus the tests named below).
 
 ## 1. What the budget buys
@@ -26,8 +29,8 @@ The code is tested on CPU (see "Tests" in `NAIRR.md`, plus the tests named below
 | Step | SU (estimate) |
 |---|---|
 | Data build, one CPU node for 14 to 20 hours | 1,350 to 1,900 |
-| Launch test, 2 H100s for an hour | about 270 |
-| Proxy A/B, 10 single-GPU runs of about 3 hours | about 4,200 |
+| Launch test (4 H100s for an hour) and a one-card speed test | about 650 |
+| Proxy A/B, 11 single-GPU runs of about 4 hours | about 5,000 to 6,000 |
 | Main run to 20B tokens (23 to 37 hours on 4 H100s) | 12,500 to 20,100 |
 | Demo: decay branch of 5B tokens, three fine-tuning runs, scoring | 7,500 to 9,000 |
 | **Everything up to the presentation** | **about 26,000 to 36,000 (under 2.5% of the class budget)** |
@@ -51,6 +54,37 @@ one by test is used:
 
 `branch_run.py` records the checkpoint's SHA-256, marks it read-only and never writes to the run it
 reads. Running it again later proves the file is still byte-identical.
+
+## 2a. The queue (measured 1 Dec 2026)
+
+ACES has about 20 usable H100s for every project (30 on paper; two nodes were drained). From the
+cluster's own records (`sacct -a -r gpu`), jobs that started between 21 Nov and 1 Dec:
+
+| Job size | Started | Median wait | Slowest quarter |
+|---|---|---|---|
+| 1 H100 | 3,528 | 5.3 hours (a third under 1 hour) | 19 hours or more |
+| 2 H100s | 206 | 7.6 hours (12 for jobs that ran 4 hours or more) | 25 hours or more |
+| 4 H100s, limit of 2 hours or less | 2 | 1.2 and 2.5 hours | |
+| 4 H100s, long | 1 | 64 hours | |
+
+Through all of November, four-card jobs with a limit of 16 hours or more waited from 14 hours to
+12 days, about 2 days typically. The scheduler plans only one day ahead (`bf_window` is the
+default) while jobs may run two, so a long multi-card job gets a reserved start only when it is at
+the top of the queue; otherwise one-card jobs keep taking each card as it frees.
+
+**Priority is fair share, and fair share counts CPU-hours only.** Priority here is almost all
+"fair share" (500,000 times a 0-to-1 factor ranked over every account's recent use, half-life 14
+days). Slurm bills cores, not GPUs (`billing=` equals the core count). Our factor fell from 1.0 to
+0.24 over the 12.5 hours the 96-core data build ran, which moved us from the front to 17th of 162
+eligible jobs; the estimate from `sshare` is 0.15 at 1.5 times that use (about 115th). So:
+
+- CPU work is rationed. The data build was stopped once it had what the presentation needs.
+- GPU jobs ask for 2 cores per card (one process per card, data read from memory-mapped shards).
+- The run takes whatever job size starts first (5.4). The trainer gives the same steps on 1, 2
+  or 4 cards and a run may change between jobs (`scripts/test_ddp.py` [6b]).
+
+Check the current state with:
+`squeue -p gpu -t PD -h -o "%Q %u %b %l %r" | sort -rn | head -30`, `sprio -j <job>`, `sshare -U -l`.
 
 ## 3. Access (Max; no credits)
 
@@ -102,7 +136,11 @@ All from `maxgpt-ultra/`, with `A=<account from myproject -m>`.
 
 **5.1 Data.** `sbatch -A $A slurm/aces/data.sbatch` downloads about 500 GB through the proxy, trains
 the tokenizer, builds the proxy shards and then the 100B shards. Commit the tokenizer file.
-Training may start before it ends. Once `data/shards/progress.json` lists 230 or more shards:
+On 1 Dec the build was cancelled at 353 shards (35.3B tokens) to save CPU-hours (section 2a). It
+resumes where it stopped when the same job is submitted again (about 6 hours on 96 cores for the
+other 65B, then an hour for the decay-phase shards, which need the finished build). Do that after
+the presentation, or sooner if the run gets within 5B tokens of the last shard.
+Training may start before the build ends. Once `data/shards/progress.json` lists 230 or more shards:
 
 ```bash
 python scripts/holdout_shard.py --shards data/shards --train data/shards_train --val data/shards_val_ultra --val-first --from-progress
@@ -111,18 +149,23 @@ python scripts/holdout_shard.py --shards data/shards --train data/shards_train -
 The first shard is the validation set for the whole run. Run the same line again when the build has
 finished; it only adds shards to the end of the training list and refuses anything else.
 
-**5.2 Launch test, 2 H100s for an hour** (as soon as the proxy shards exist):
+**5.2 Launch test, 4 H100s for an hour** (as soon as the proxy shards exist; `gpu_debug` was drained):
 
 ```bash
-MAXGPT_GPUS=2 MAXGPT_RUN=runs/launch_test MAXGPT_TRAIN_SHARDS=data/shards_proxy_train MAXGPT_VAL_SHARDS=data/shards_proxy_val \
-MAXGPT_EVAL_EVERY=50 sbatch -A $A -p gpu_debug --gres=gpu:h100:2 --cpus-per-task=16 --mem=80G -t 01:00:00 -J maxgpt-launchtest slurm/aces/pretrain.sbatch
+MAXGPT_RUN=runs/launch_test MAXGPT_TRAIN_SHARDS=data/shards_proxy_train MAXGPT_VAL_SHARDS=data/shards_proxy_val \
+MAXGPT_EVAL_EVERY=50 sbatch -A $A --cpus-per-task=8 -t 01:00:00 -J maxgpt-launchtest slurm/aces/pretrain.sbatch
 ```
 
-Check as in `NAIRR.md` 6a: two GPUs in the `[train]` line, tokens per second (double it for four
-cards), an evaluation and a benchmark score at step 50, the clean stop 45 minutes in, a checkpoint.
+Check as in `NAIRR.md` 6a: four GPUs in the `[train]` line, tokens per second, an evaluation and a
+benchmark score at step 50, the clean stop 45 minutes in, a checkpoint. A four-card job may wait
+a day or more (section 2a), so a one-card speed test answers the speed and core questions first
+(a one-off job script kept beside its output in `runs/speedtest/` on the cluster: three ten-step
+runs of `scripts/train.py`, on 4 cores, on 2 cores, and on 2 cores with 16-window micro-batches).
+A real link on one card proves the rest.
 
-**5.3 Proxy A/B.** `sbatch -A $A slurm/aces/proxy.sbatch` (ten runs), plus `--array=10` for the
-plain-mix data arm. Then `python scripts/proxy_verdict.py --runs runs/proxy`. The rule is fixed in
+**5.3 Proxy A/B.** Eleven one-card runs, 2 cores each (index 10 is the plain-mix data arm):
+`sbatch -A $A --cpus-per-task=2 --mem=32G --array=0-10 slurm/aces/proxy.sbatch`.
+Then `python scripts/proxy_verdict.py --runs runs/proxy`. The rule is fixed in
 that script. What each verdict changes in `configs/ultra_h100.yaml`:
 
 | Arm adopted | Change |
@@ -137,10 +180,10 @@ that script. What each verdict changes in `configs/ultra_h100.yaml`:
 
 If the A/B is not finished by the cutoff in section 6, launch the config as committed.
 
-**5.4 The main run, paused at 20B tokens:**
+**5.4 The main run, paused at 20B tokens**, queued in three job sizes at once:
 
 ```bash
-for i in 1 2; do MAXGPT_PAUSE_AT_STEP=19072 sbatch -A $A slurm/aces/pretrain.sbatch; done
+MAXGPT_PAUSE_AT_STEP=19072 bash slurm/aces/queue_run.sh -A $A 1 2 4
 bash slurm/status.sh
 ```
 
@@ -148,7 +191,23 @@ Step 19,072 is 20.0B tokens and is also a permanent milestone (`milestone_000190
 writes a weights-only snapshot every 250 steps and keeps the last 20. When it stops it leaves
 `PAUSED`, and queued links exit on their own.
 
-**5.5 The demo model.** Route A:
+How the sizes share one run (`slurm/pretrain_chain.sbatch`, tested by `scripts/test_slurm_chain.sh`
+[11] to [20]): the run folder holds `LOCK/owner`, the job that trains. A job that starts and finds a
+smaller job training asks it to checkpoint (the same `STOP` file the time limit uses), waits up to
+30 minutes, then carries on from that checkpoint. A job that finds an equal or bigger one training
+exits at once. A lock left by a job the scheduler no longer knows is cleared; a scheduler that does
+not answer is never read as "gone". A watchdog in every link stops a trainer that has logged
+nothing for 45 minutes (exit 6), so a hung process cannot burn the rest of the limit.
+
+A link that ends at its time limit is not replaced automatically: queue the next one with
+`queue_run.sh` (same command). Exit codes: 0 done, paused, handed over or nothing to do; 3 a halt
+file; 4 the trainer in charge did not hand over; 5 the scheduler did not answer; 6 stalled; 7 lost
+the lock.
+
+**5.5 The demo model.** Both routes fine-tune on `data/sft.jsonl`, which the data job writes only
+after the last shard. With the build stopped early, make it on its own first (a small CPU job or
+the login node): `python scripts/prepare_data.py --config configs/ultra_h100.yaml --posttrain-only`.
+Route A:
 
 ```bash
 python scripts/merge_weights.py --run runs/pretrain --upto 19072 --window-steps 1000,2000,4000 --out-dir runs/demo_merge
@@ -186,26 +245,33 @@ proves the checkpoint is unchanged. Delete `runs/pretrain/PAUSED` and submit lin
 
 ## 6. Dates
 
-Assuming 150,000 to 240,000 tokens per second on 4 H100s (a published 1B model of the same width runs at
-about 55,000 per H100) and no queue wait, both unmeasured here:
+Revised 1 Dec for the measured queue. Speed is still an estimate (37,500 to 60,000 tokens per
+second per H100, so 3.2B to 5.2B tokens a day per card; a published 1B model of the same width
+runs at about 55,000):
 
 | When | What |
 |---|---|
-| Mon 30 Nov | Access and free setup. Go for the data job by evening. |
-| Tue 1 Dec | Launch test in the morning, proxy A/B through the day. A/B cutoff: Wed 2 Dec, noon. |
-| Tue night to Wed 2 Dec, noon | The main run starts. |
-| Thu 3 Dec | 20B tokens reached 23 to 37 hours after the start. Routes A and B begin. |
-| Fri 4 Dec | Fine-tuned candidates scored, one picked, copied to the Mac. |
-| Sat 5 and Sun 6 Dec | Rehearsal and slack. |
+| Mon 30 Nov | Access, free setup, data job. Done. |
+| Tue 1 Dec | Data to 35B tokens. Proxy runs and the speed test queued at 11:02 CST. |
+| Wed 2 Dec, noon | A/B cutoff. The main run is queued in three sizes with the settings the verdict picks. |
+| Sat 5 Dec, noon | The newest milestone becomes the demo checkpoint: about 11B if one card carried the run alone, 20B if two or four cards did for most of it. |
+| Sat 5 and Sun 6 Dec | Merge (route A) or decay branch (route B), fine-tuning, scoring, copy to the Mac. |
 
-**Latest start of the main run that still reaches 20B with a day of slack: Thu 3 Dec, evening.**
-Later than that, show the newest 5B milestone that exists by Sat 5 Dec noon (each 5B takes 6 to 9
-hours); routes A and B work from any milestone, with the matching branch config.
+20B tokens is about 117 card-hours: 29 hours on four cards, 58 on two, 5 days on one. Routes A
+and B work from any 5B milestone with the matching branch config. Route B needs the decay-phase
+shards, which do not exist until the data build is finished: without them set
+`train.anneal.optional: true` in the branch config, or use route A.
 
-## 7. Unknown until login
+## 7. Still unknown
 
-Whether a 4x H100 node is free and how long the queue is (`gpuavail`); the real speed; whether the
-proxy carries 500 GB from Hugging Face at a usable rate (if not, set `HF_HUB_DISABLE_XET=1` or ask
-the help desk); which Python module exists; whether ACCESS service units expire with the Texas A&M
-fiscal year; how long a 4.4 GB copy through the jump host takes (the documented route for large
-files is the Globus collection "ACCESS TAMU ACES DTN").
+The real speed on an H100, and whether the installed PyTorch build (CUDA 13.2) works with the
+node's driver: both answered by the first GPU job that starts. In case it does not, a second
+environment with the CUDA 12.6 build sits beside the first, and `slurm/env.sh` on the cluster
+switches a job to it when the default build cannot use the GPU. Whether ACCESS service units expire
+with the Texas A&M fiscal year. How long a 4.4 GB copy through the jump host takes (the documented
+route for large files is the Globus collection "ACCESS TAMU ACES DTN"). Whether the first 6% of
+the NVIDIA High-Quality files is a fair sample of the set (file order not checked).
+
+Answered since 29 Nov: the proxy carried 510 GB from Hugging Face without trouble; the Python
+module is `GCCcore/13.3.0 Python/3.12.3`; every source opens with the field `text`; a job's script
+is read from the repository when the job starts, so a `git pull` changes what queued jobs run.

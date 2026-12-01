@@ -10,6 +10,7 @@
 
 Then `train.py` / the GUI can run the whole pipeline. Use --smoke for a tiny local
 dry-run (no network, writes to /tmp) that exercises all of the above.
+--posttrain-only builds step 3 alone (for a shard build that was stopped before it got there).
 """
 import argparse
 import itertools
@@ -76,6 +77,46 @@ def _counting(it, label, every=50_000):
     print(f"[prepare] {label}: done, {n:,} docs", flush=True)
 
 
+def build_posttrain(args, raw: dict) -> None:
+    """Step 3: the SFT chat data and the DPO preference data. Needs neither the tokenizer nor the shards."""
+    if args.smoke:
+        for path, rows in ((args.sft_out, SMOKE_SFT), (args.pref_out, SMOKE_PREF)):
+            with open(path, "w", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+        print(f"[prepare] sft={len(SMOKE_SFT)} rows, prefs={len(SMOKE_PREF)} rows (smoke)")
+        return
+    pt = raw.get("posttrain", {}) or {}
+    decon = Decontaminator(pt.get("decontaminate_against", "data/bench"))
+    if decon.grams:
+        print(f"[prepare] decontaminating SFT data against {decon.sources:,} eval examples (13-gram overlap)")
+    print(f"[prepare] building SFT chat data ({pt.get('sft_source', 'ultrachat')}) -> {args.sft_out} ...", flush=True)
+    if pt.get("sft_source", "ultrachat") == "smoltalk2":
+        counts = build_sft_jsonl_smoltalk2(args.sft_out, mix=pt.get("sft_mix") or None, decontaminator=decon)
+        ns = sum(v for k, v in counts.items() if not k.startswith("_"))
+        print(f"[prepare]   dropped {counts['_dropped_contaminated']:,} conversations that overlap the eval suite")
+    else:
+        ns = build_sft_jsonl(args.sft_out, n=args.sft_examples)
+    if pt.get("sft_extra_oasst"):   # ultra only: add OpenAssistant for casual / small-talk
+        print(f"[prepare] adding OpenAssistant (oasst1 + oasst2) on top of UltraChat ...", flush=True)
+        no = append_oasst_jsonl(args.sft_out)
+        ns += no
+        print(f"[prepare]   +{no:,} OASST conversations")
+    src = PREF_SOURCES[pt.get("pref_source", "ultrafeedback")]
+    print(f"[prepare] building DPO preference data ({pt.get('pref_source', 'ultrafeedback')}) -> {args.pref_out} ...", flush=True)
+    npf = build_pref_jsonl(args.pref_out, n=int(pt.get("pref_examples", args.pref_examples)),
+                           name=src["name"], split=src["split"], min_margin=src["min_margin"])
+    print(f"[prepare] sft={ns:,} rows, prefs={npf:,} rows")
+
+
+def _leave() -> None:
+    """Every file is written and closed by now. Leave without the interpreter's shutdown, which can wait
+    forever on the helper threads of streaming readers that are still open (see scripts/probe_sources.py)."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/ultra.yaml")
@@ -93,6 +134,8 @@ def main() -> None:
     ap.add_argument("--sft-examples", type=int, default=100_000)
     ap.add_argument("--pref-examples", type=int, default=60_000)
     ap.add_argument("--skip-posttrain", action="store_true", help="only build the pretrain corpus")
+    ap.add_argument("--posttrain-only", action="store_true",
+                    help="only build the SFT and DPO data (step 3): no tokenizer, no shards, no source check")
     ap.add_argument("--smoke", action="store_true", help="tiny local dry-run, no network")
     ap.add_argument("--mix", choices=sorted(MIXES), default="pretrain",
                     help="which source mix (data/prepare.py MIXES). anneal = the decay-phase mix; pair it with "
@@ -124,6 +167,13 @@ def main() -> None:
         vocab, sample_docs, shard_size, max_tokens = 2000, 5000, 4096, 20000
     else:
         sample_docs, shard_size = args.tokenizer_sample_docs, args.shard_size
+
+    if args.posttrain_only:
+        if args.skip_posttrain:
+            raise SystemExit("[prepare] --posttrain-only with --skip-posttrain leaves nothing to build")
+        build_posttrain(args, raw)
+        print("[prepare] done: SFT and DPO data only (tokenizer and shards untouched)")
+        _leave()
 
     # A source downloaded for a smaller build would run dry partway through this one: stop now, not hours in.
     short = [] if args.smoke else short_downloads(MIX, args.sources_root, max_tokens)
@@ -186,41 +236,10 @@ def main() -> None:
 
     # 3) SFT + DPO data
     if not args.skip_posttrain:
-        if args.smoke:
-            for path, rows in ((args.sft_out, SMOKE_SFT), (args.pref_out, SMOKE_PREF)):
-                with open(path, "w", encoding="utf-8") as f:
-                    for r in rows:
-                        f.write(json.dumps(r) + "\n")
-            print(f"[prepare] sft={len(SMOKE_SFT)} rows, prefs={len(SMOKE_PREF)} rows (smoke)")
-        else:
-            pt = raw.get("posttrain", {}) or {}
-            decon = Decontaminator(pt.get("decontaminate_against", "data/bench"))
-            if decon.grams:
-                print(f"[prepare] decontaminating SFT data against {decon.sources:,} eval examples (13-gram overlap)")
-            print(f"[prepare] building SFT chat data ({pt.get('sft_source', 'ultrachat')}) -> {args.sft_out} ...")
-            if pt.get("sft_source", "ultrachat") == "smoltalk2":
-                counts = build_sft_jsonl_smoltalk2(args.sft_out, mix=pt.get("sft_mix") or None, decontaminator=decon)
-                ns = sum(v for k, v in counts.items() if not k.startswith("_"))
-                print(f"[prepare]   dropped {counts['_dropped_contaminated']:,} conversations that overlap the eval suite")
-            else:
-                ns = build_sft_jsonl(args.sft_out, n=args.sft_examples)
-            if pt.get("sft_extra_oasst"):   # ultra only: add OpenAssistant for casual / small-talk
-                print(f"[prepare] adding OpenAssistant (oasst1 + oasst2) on top of UltraChat ...")
-                no = append_oasst_jsonl(args.sft_out)
-                ns += no
-                print(f"[prepare]   +{no:,} OASST conversations")
-            src = PREF_SOURCES[pt.get("pref_source", "ultrafeedback")]
-            print(f"[prepare] building DPO preference data ({pt.get('pref_source', 'ultrafeedback')}) -> {args.pref_out} ...")
-            npf = build_pref_jsonl(args.pref_out, n=int(pt.get("pref_examples", args.pref_examples)),
-                                   name=src["name"], split=src["split"], min_margin=src["min_margin"])
-            print(f"[prepare] sft={ns:,} rows, prefs={npf:,} rows")
+        build_posttrain(args, raw)
 
     print("[prepare] done. next:  python gui/server.py --config " + args.config)
-    # Every file is written and closed by now. Leave without the interpreter's shutdown, which can wait
-    # forever on the helper threads of streaming readers that are still open (see scripts/probe_sources.py).
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+    _leave()
 
 
 if __name__ == "__main__":

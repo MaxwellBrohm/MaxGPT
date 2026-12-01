@@ -565,6 +565,30 @@ def main() -> None:
     assert refused(lambda: holdout(b16, tr16, va16 + "_b", n_val=2, val_first=True), ValueError, "saved position")
     print(f"  split at {len(done16)} finished shards, then at {len(whole_meta16['shards'])}: validation unchanged, training list only grew, same tokens at the saved position ✓")
 
+    print("\n[17] --posttrain-only writes the chat and preference data and nothing else")
+    made17 = ["/tmp/mgu_prep_tok.json", "/tmp/mgu_prep_shards", "/tmp/mgu_prep_sft.jsonl", "/tmp/mgu_prep_prefs.jsonl"]
+    for path in made17:
+        shutil.rmtree(path, ignore_errors=True)
+        if os.path.isfile(path):
+            os.remove(path)
+    prep = [sys.executable, os.path.join(here, "scripts", "prepare_data.py"), "--config", os.path.join(here, "configs", "ultra.yaml"), "--smoke"]
+    r17 = subprocess.run(prep + ["--posttrain-only"], cwd=here, capture_output=True, text=True, timeout=300)
+    text17 = r17.stdout + r17.stderr
+    assert r17.returncode == 0 and "SFT and DPO data only" in text17, text17[-1500:]
+    rows17 = [sum(1 for l in open(path, encoding="utf-8") if l.strip()) for path in made17[2:]]
+    assert min(rows17) >= 1, f"the chat and preference files must have rows: {rows17}"
+    assert not os.path.exists(made17[0]) and not os.path.exists(made17[1]), "--posttrain-only must not train a tokenizer or write shards"
+    assert "training" not in text17 and "tokenizing" not in text17, text17[-1500:]
+    r17b = subprocess.run(prep + ["--posttrain-only", "--skip-posttrain"], cwd=here, capture_output=True, text=True, timeout=300)
+    assert r17b.returncode != 0 and "leaves nothing to build" in (r17b.stdout + r17b.stderr), (r17b.stdout + r17b.stderr)[-800:]
+    for path in made17[2:]:
+        os.remove(path)
+    r17c = subprocess.run(prep, cwd=here, capture_output=True, text=True, timeout=300)          # the whole pipeline still ends with step 3
+    assert r17c.returncode == 0 and all(os.path.exists(path) for path in made17), (r17c.stdout + r17c.stderr)[-1500:]
+    r17d = subprocess.run(prep + ["--skip-posttrain"], cwd=here, capture_output=True, text=True, timeout=300)
+    assert r17d.returncode == 0 and "sft=" not in r17d.stdout, r17d.stdout[-800:]
+    print(f"  chat rows {rows17[0]}, preference rows {rows17[1]}; no tokenizer, no shards; the full run still builds all four ✓")
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)

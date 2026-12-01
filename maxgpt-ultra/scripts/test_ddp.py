@@ -5,7 +5,8 @@ So we run the tiny model single-process, then under `torchrun --nproc_per_node=2
 same config, and compare the final weights. Also checked: the data loaders hand each rank a
 disjoint slice whose union is exactly what one process would have read; fp16 loss scaling
 under DDP matches fp32 DDP bit for bit; the sharded DPO reference precompute matches the
-single-process one; a GUI pause (stop file seen by rank 0 only) stops every rank cleanly.
+single-process one; a GUI pause (stop file seen by rank 0 only) stops every rank cleanly; a
+run that stops and continues with a different number of ranks ends with the same weights.
 
 Run from maxgpt-ultra/:  ../venv/bin/python scripts/test_ddp.py
 """
@@ -35,6 +36,7 @@ SHARDS = "/tmp/maxgpt_ultra_ddp_shards"
 OUT = "/tmp/maxgpt_ultra_ddp"
 SEQ = 16
 STEPS = 6
+SWITCH_AT = 3        # the step at which the "change of GPU count" runs stop one job and start the next
 DOCS = [
     "The cat sat on the mat while the dog ran in the yard near the old red barn.",
     "Numbers like 7 and 42 and 100 show up when we count things in the world.",
@@ -84,6 +86,20 @@ def run_pretrain(out, precision, stop_file=None, optimizer="adamw", extra=None):
     return {k: v.detach().clone() for k, v in model.state_dict().items()}, tr.step
 
 
+def run_segment(out, upto, resume, optimizer="normuon"):
+    """Train the run in `out` up to step `upto`, from scratch or from its checkpoint (one job of a chain).
+    Returns (weights, the step it started from, the step it reached)."""
+    tok = UltraTokenizer(TOK)
+    model = build_model(tok.vocab_size)
+    tr = Trainer(model, PackedShardDataset(SHARDS, SEQ), {**TCFG, "precision": "fp32", "optimizer": optimizer},
+                 device="cpu", out_dir=out, seed=0)
+    if resume:
+        assert tr.resume_if_available(), f"nothing to resume from in {out}"
+    start = tr.step
+    tr.train(max_steps=upto - tr.step)
+    return {k: v.detach().clone() for k, v in model.state_dict().items()}, start, tr.step
+
+
 def run_dpo(out):
     tok = UltraTokenizer(TOK)
     policy = build_model(tok.vocab_size)
@@ -117,6 +133,12 @@ def worker(mode: str) -> None:
             extra = {"anneal": {"shards": ANN, "frac": 0.5, "ramp_tokens": 0, "start": 2}}
         w, step = run_pretrain(out, prec, optimizer=("adamw" if opt in ("", "shares", "auto", "anneal") else opt), extra=extra)
         res = {"weights": w, "step": step}
+    elif mode == "switch-1to2":          # one process trained the first steps in this folder; two ranks carry on
+        w, start, step = run_segment(out, STEPS, resume=True)
+        res = {"weights": w, "start": start, "step": step}
+    elif mode == "switch-2to1":          # two ranks train the first steps; one process carries on afterwards
+        w, start, step = run_segment(out, SWITCH_AT, resume=False)
+        res = {"weights": w, "start": start, "step": step}
     elif mode == "dpo":
         w, rc, rr, step = run_dpo(out)
         res = {"weights": w, "ref_c": rc, "ref_r": rr, "step": step}
@@ -319,6 +341,27 @@ def main() -> None:
     same_weights(n0["weights"], w_nm)
     mx = max(float((n0["weights"][k] - w_nm[k]).abs().max()) for k in w_nm)
     print(f"  rank0 == rank1 bit for bit; vs single max |diff| {mx:.1e} ✓")
+
+    print("\n[6b] a run that changes its GPU count between jobs ends where a run that never did ends")
+    d12 = os.path.join(OUT, "switch-1to2")
+    _, s_from, s_to = run_segment(d12, SWITCH_AT, resume=False)            # job 1: one process, then a checkpoint
+    assert (s_from, s_to) == (0, SWITCH_AT), (s_from, s_to)
+    torchrun("switch-1to2")                                                # job 2: two ranks resume and finish
+    x0, x1 = load_ranks("switch-1to2")
+    assert x0["start"] == x1["start"] == SWITCH_AT, f"the two-rank job did not resume at step {SWITCH_AT}: {x0['start']}, {x1['start']}"
+    assert x0["step"] == x1["step"] == STEPS, (x0["step"], x1["step"])
+    same_weights(x0["weights"], x1["weights"], exact=True)
+    same_weights(x0["weights"], w_nm)
+    mx12 = max(float((x0["weights"][k] - w_nm[k]).abs().max()) for k in w_nm)
+    torchrun("switch-2to1")                                                # job 1: two ranks, then a checkpoint
+    y0, y1 = load_ranks("switch-2to1")
+    assert y0["step"] == y1["step"] == SWITCH_AT, (y0["step"], y1["step"])
+    w21, s_from, s_to = run_segment(os.path.join(OUT, "switch-2to1"), STEPS, resume=True)   # job 2: one process
+    assert (s_from, s_to) == (SWITCH_AT, STEPS), (s_from, s_to)
+    same_weights(w21, w_nm)
+    mx21 = max(float((w21[k] - w_nm[k]).abs().max()) for k in w_nm)
+    assert any(y0["weights"][k].ne(w_nm[k]).any() for k in w_nm), "the weights at the switch equal the final ones: the second job trained nothing"
+    print(f"  1 -> 2 processes at step {SWITCH_AT}: max |diff| vs one uninterrupted process {mx12:.1e}; 2 -> 1: {mx21:.1e} ✓")
 
     print("\n[7] pause: stop file seen by rank 0 only -> every rank exits cleanly")
     text = torchrun("pause")
