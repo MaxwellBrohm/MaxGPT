@@ -436,6 +436,21 @@ mkdir -p "$T/r22m"; fg r22m MAXGPT_RUN=r22m MAXGPT_GPUS=2 FAKE_MODE=hang MAXGPT_
 [ $rc -eq 6 ] && [ "$(rq r22m)" = "begin=|ifnone=1|args=2
 begin=|ifnone=|args=--wake" ] && [ "$(cat "$T/r22m/STRIKES")" = 1 ] || fail "r22m: rc=$rc '$(rq r22m)' $(cat "$T/r22m.log")"
 
+echo "[22b] HOLD keeps every link from training, whatever its size, and each one asks for a later look"
+mkdir -p "$T/r22p"; echo "settings not final" > "$T/r22p/HOLD"
+fg r22p MAXGPT_RUN=r22p MAXGPT_GPUS=4 FAKE_MODE=finish "$RQ" RQ_LOG="$T/r22p.rq"; rc=$?
+[ $rc -eq 0 ] && [ ! -f "$T/r22p/LAUNCHED" ] && [ ! -e "$T/r22p/LOCK" ] && [ "$(rq r22p)" = "begin=now+1hour|ifnone=1|args=4" ] && grep -q "HOLD is present in r22p (settings not final)" "$T/r22p.log" || fail "r22p: rc=$rc '$(rq r22p)' $(ls "$T/r22p") $(cat "$T/r22p.log")"
+fg r22p MAXGPT_RUN=r22p MAXGPT_GPUS=1 FAKE_MODE=finish "$RQ" RQ_LOG="$T/r22p.rq" MAXGPT_HOLD_RECHECK=now+10minutes
+[ "$(rq r22p | tail -n 1)" = "begin=now+10minutes|ifnone=1|args=1" ] && [ ! -f "$T/r22p/LAUNCHED" ] || fail "r22p: the delay for the next look is a setting: '$(rq r22p)'"
+fg r22p_plain MAXGPT_RUN=r22p MAXGPT_GPUS=1 FAKE_MODE=finish; rc=$?                      # without the queueing command it only leaves
+[ $rc -eq 0 ] && [ ! -f "$T/r22p/LAUNCHED" ] && [ "$(rqn r22p)" = 2 ] || fail "r22p plain: rc=$rc"
+mkdir -p "$T/r22q/LOCK"; echo "pid $$ 1 somewhere 0" > "$T/r22q/LOCK/owner"; touch "$T/r22q/HOLD"   # a hold is checked before anyone is asked to hand over
+fg r22q MAXGPT_RUN=r22q MAXGPT_GPUS=4 FAKE_MODE=finish; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r22q/STOP" ] && [ ! -e "$T/r22q/WAITING" ] || fail "r22q: a held link must not ask a running trainer to stop: $(ls "$T/r22q")"
+rm -f "$T/r22p/HOLD"
+fg r22p MAXGPT_RUN=r22p MAXGPT_GPUS=1 FAKE_MODE=finish "$RQ" RQ_LOG="$T/r22p.rq"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r22p/DONE" ] || fail "r22p: with HOLD gone the run must train: rc=$rc $(cat "$T/r22p.log")"
+
 echo "[23] queue_run.sh: a begin time, no second link of a size that is already waiting, waking, and a clean environment for the new job"
 mkdir -p "$T/sq2"; rm -f "$T/sb.log" "$T/sb.log.env"
 cat > "$T/bin/scontrol" <<'SC'

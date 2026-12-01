@@ -206,16 +206,19 @@ that script. What each verdict changes in `configs/ultra_h100.yaml`:
 
 If the A/B is not finished by the cutoff in section 6, launch the config as committed.
 
-**5.4 The main run, paused at 20B tokens**, queued in three job sizes at once:
+**5.4 The main run**, queued in three job sizes at once, with a pause step:
 
 ```bash
-MAXGPT_PAUSE_AT_STEP=19072 bash slurm/aces/queue_run.sh -A $A 1 2 4
+MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh -A $A 1 2 4
 bash slurm/status.sh
 ```
 
-Step 19,072 is 20.0B tokens and is also a permanent milestone (`milestone_00019072.pt`). The run
-writes a weights-only snapshot every 250 steps and keeps the last 20. When it stops it leaves
-`PAUSED`, and queued links exit on their own.
+The plan of 30 Nov paused at 20B tokens (step 19,072). On 1 Dec the due date turned out to be
+14 Dec and the pause moved to 35.0B (step 33,376): as far as the data built so far and the 50,000
+SU reach. Every 5B tokens the run keeps a permanent checkpoint (`milestone_00019072.pt` is 20.0B),
+so the 20B model is still there to compare with later ones. The run writes a weights-only snapshot
+every 250 steps and keeps the last 20. When it stops it leaves `PAUSED`, and queued links exit on
+their own.
 
 How the sizes share one run (`slurm/pretrain_chain.sbatch`, tested by `scripts/test_slurm_chain.sh`
 [11] to [24]): the run folder holds `LOCK/owner`, the job that trains. A job that starts and finds a
@@ -240,6 +243,21 @@ command, and:
 
 So the run stops by itself at the pause step and nowhere else. `queue_run.sh` refuses to queue
 a run unless it is told where it stops (`MAXGPT_PAUSE_AT_STEP=...` in front, or `--no-pause`).
+The pause step is also what keeps the run inside the data that exists: the loader starts over at
+the first shard when it runs out, so never set it past the tokens in `data/shards_train`
+(35.2B on 1 Dec: step 33,376 is 35.0B).
+
+**Getting in line before the settings are final.** A file named `HOLD` in the run folder keeps
+every link from training: a link that starts while it is there leaves at once and queues itself
+again for an hour later. The big jobs wait a day or two, so they can be queued under a hold while
+the proxy runs finish:
+
+```bash
+mkdir -p runs/pretrain && echo "settings not final" > runs/pretrain/HOLD
+MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh -A $A 2 4
+# when configs/ultra_h100.yaml is final (committed and pulled):
+rm runs/pretrain/HOLD && MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh --wake -A $A 1
+```
 To stop everything by hand: `touch runs/pretrain/NOQUEUE`, then `scancel` the links (`squeue -u
 $USER`). `--once` queues links that do not queue successors.
 

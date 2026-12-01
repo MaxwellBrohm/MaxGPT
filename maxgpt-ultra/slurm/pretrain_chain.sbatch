@@ -43,6 +43,11 @@
 # queues itself again for later (MAXGPT_RECHECK, default now+6hours), so a smaller size is always
 # there to fall back on. Nothing is queued once the run is finished, paused or halted, when the
 # file NOQUEUE is in the run folder, or after three links in a row that made no progress.
+#
+# A file named HOLD in the run folder keeps every link from training: a link that starts while it
+# is there leaves at once and (with MAXGPT_REQUEUE) queues itself again for MAXGPT_HOLD_RECHECK
+# (default now+1hour). It lets the big jobs, which wait a day or two, get in line before the run's
+# settings are final. Delete HOLD (and wake the waiting links) when they are.
 
 set -uo pipefail
 ROOT="${MAXGPT_ROOT:-${SLURM_SUBMIT_DIR:-$PWD}}"
@@ -275,6 +280,12 @@ queue_again() {
     fi
     return 0
 }
+
+if [ -f "$RUN/HOLD" ]; then
+    say "HOLD is present in $RUN ($(first_line "$RUN/HOLD")): the run is not to start yet. Not training."
+    queue_again "${MAXGPT_HOLD_RECHECK:-now+1hour}" "to look again once the hold may be gone"
+    exit 0
+fi
 
 trap 'release_run' EXIT
 trap 'say "signal received while waiting for the run: leaving"; [ -n "$ASKED" ] && rm -f "$STOP"; exit 143' USR1 TERM
