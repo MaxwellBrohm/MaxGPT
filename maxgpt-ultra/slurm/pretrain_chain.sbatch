@@ -35,6 +35,14 @@
 # once. The step count, the schedule and the data read are the same for every GPU count, so the
 # run does not notice the change. A watchdog stops a trainer that has gone silent, so a hung
 # process cannot burn the rest of the time limit.
+#
+# With MAXGPT_REQUEUE set (a command that queues one link when a GPU count is appended; on ACES
+# "bash slurm/aces/queue_run.sh -A <account>", which queue_run.sh hands to every link it queues;
+# the command is split at spaces and run from the repository root) the links keep the queue stocked themselves: a link
+# that stops at its time limit queues its successor, and a link that finds the run in bigger hands
+# queues itself again for later (MAXGPT_RECHECK, default now+6hours), so a smaller size is always
+# there to fall back on. Nothing is queued once the run is finished, paused or halted, when the
+# file NOQUEUE is in the run folder, or after three links in a row that made no progress.
 
 set -uo pipefail
 ROOT="${MAXGPT_ROOT:-${SLURM_SUBMIT_DIR:-$PWD}}"
@@ -112,7 +120,10 @@ ME_LINE="$ME_KIND $ME_ID $GPUS $(hostname) $(date +%s)"
 mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }   # GNU first, then BSD
 first_line() { [ -f "$1" ] && head -n 1 "$1" 2>/dev/null; return 0; }
 
-# alive KIND ID -> 0 it is running (or queued to run again), 1 it is gone, 2 cannot tell.
+# alive KIND ID -> 0 it is running (or queued to run again), 1 it is gone, 2 cannot tell yet.
+# A job the scheduler is still winding down (COMPLETING) is in neither camp: its trainer has stopped,
+# but calling it alive would send a successor that starts in that minute away for hours, so the
+# caller is told to look again.
 alive() {
     local out rc
     case "$1" in
@@ -120,7 +131,8 @@ alive() {
         slurm)
             out="$(squeue -h -j "$2" -o %T 2>&1)"; rc=$?
             case "$out" in
-                *RUNNING*|*PENDING*|*COMPLETING*|*CONFIGURING*|*SUSPENDED*|*REQUEUE*|*RESIZING*|*SIGNALING*|*STAGE_OUT*) return 0;;
+                *COMPLETING*|*STAGE_OUT*) return 2;;
+                *RUNNING*|*PENDING*|*CONFIGURING*|*SUSPENDED*|*REQUEUE*|*RESIZING*|*SIGNALING*) return 0;;
                 *"Invalid job id"*) return 1;;
             esac
             [ "$rc" -eq 0 ] && return 1          # the scheduler answered, and the job is not in a live state
@@ -179,6 +191,7 @@ acquire_run() {
                     rm -f "$WAITING"
                 elif [ "$g" -ge "$GPUS" ]; then
                     say "$kind $id ($g GPU(s)) is waiting to take over this run; this job has $GPUS: nothing to do"
+                    queue_again "$RECHECK" "to look again later"
                     exit 0
                 fi
             fi
@@ -212,7 +225,8 @@ acquire_run() {
         if [ "$st" -eq 2 ]; then                 # no answer about the owner: never guess that it is gone
             silent=$((silent + 1))
             if [ "$silent" -ge "$SCHED_TRIES" ]; then
-                say "cannot tell whether $kind $id still trains this run (the scheduler does not answer): not starting"
+                say "cannot tell whether $kind $id still trains this run (the scheduler does not say): not starting"
+                queue_again "$RECHECK" "to try again later"
                 exit 5
             fi
             sleep "$SCHED_POLL"
@@ -221,6 +235,7 @@ acquire_run() {
         silent=0
         if [ "$GPUS" -le "$g" ]; then
             say "$kind $id is training this run on $g GPU(s); this job has $GPUS: nothing to do"
+            queue_again "$RECHECK" "to look again later"
             exit 0
         fi
         if [ -z "$ASKED" ]; then
@@ -232,15 +247,39 @@ acquire_run() {
         if [ $(( $(date +%s) - t0 )) -ge "$HANDOFF_WAIT" ]; then
             say "$kind $id did not hand over within $HANDOFF_WAIT seconds: giving up, it keeps the run"
             rm -f "$STOP"                        # take the request back, or it would stop later with nobody to follow
+            queue_again "$RECHECK" "to try again later"
             exit 4
         fi
         sleep "$HANDOFF_POLL"
     done
 }
 
+# --- Links that queue their own successors ----------------------------------------------------
+REQUEUE="${MAXGPT_REQUEUE:-}"
+RECHECK="${MAXGPT_RECHECK:-now+6hours}"
+MAX_STRIKES="${MAXGPT_MAX_STRIKES:-3}"
+ckpt_step() { sed -n 's/.*"step": *\([0-9][0-9]*\).*/\1/p' "$RUN/checkpoints/latest.json" 2>/dev/null | head -n 1; }
+
+# queue_again WHEN WHY: one more link of this job's size. WHEN is a begin time for the scheduler, or
+# "" for as soon as it can run. The command skips the submission when such a link is already waiting.
+queue_again() {
+    [ -n "$REQUEUE" ] || return 0
+    if [ -e "$RUN/NOQUEUE" ]; then
+        say "NOQUEUE is present in $RUN: not queueing another link"
+        return 0
+    fi
+    if MAXGPT_BEGIN="$1" MAXGPT_IF_NONE=1 $REQUEUE "$GPUS"; then
+        say "asked for another $GPUS-GPU link $2"
+    else
+        say "could not queue another $GPUS-GPU link $2: queue one by hand (ACES.md 5.4)"
+    fi
+    return 0
+}
+
 trap 'release_run' EXIT
 trap 'say "signal received while waiting for the run: leaving"; [ -n "$ASKED" ] && rm -f "$STOP"; exit 143' USR1 TERM
 acquire_run
+STEP0="$(ckpt_step)"; STEP0="${STEP0:-0}"        # where this link picks the run up
 
 rm -f "$STOP"                                   # a stop request left over from the previous link, or from the hand-over
 trap 'say "time limit near: asking the trainer to checkpoint and stop"; touch "$STOP"' USR1
@@ -344,17 +383,44 @@ if [ "$WHY" = lost_lock ]; then
     say "this job lost the run's lock to another job and stopped without writing a checkpoint. Check that only one job trains $RUN."
     exit 7
 fi
+
+# The run is not finished and this link is ending. Did it get anywhere? Three links in a row that
+# did not (a crash at start, a hang) stop the links from queueing more of themselves.
+STEP1="$(ckpt_step)"; STEP1="${STEP1:-0}"
+carry_on() {
+    local strikes
+    if [ "$STEP1" -gt "$STEP0" ]; then
+        rm -f "$RUN/STRIKES"
+    else
+        strikes="$(first_line "$RUN/STRIKES")"; strikes=$(( ${strikes:-0} + 1 ))
+        echo "$strikes" > "$RUN/STRIKES"
+        if [ "$strikes" -ge "$MAX_STRIKES" ]; then
+            [ -n "$REQUEUE" ] && say "$strikes links in a row ended without progress (still at step $STEP1): not queueing another. Fix the cause, delete $RUN/STRIKES, then queue a link by hand."
+            return 0
+        fi
+    fi
+    queue_again "" "to carry on from step $STEP1"
+    if [ -n "$REQUEUE" ] && [ ! -e "$RUN/NOQUEUE" ]; then
+        $REQUEUE --wake || true                   # links of other sizes that were waiting for a later look
+    fi
+    return 0
+}
+
 if [ "$WHY" = stall ]; then
     say "the trainer was stopped after $STALL_S seconds without progress. The log above shows where it hung; the next link resumes from the last checkpoint."
+    carry_on
     exit 6
 fi
 if [ "$RC" -ne 0 ]; then
     say "the trainer exited with code $RC before finishing. Check the log above; the next link will try to resume."
+    carry_on
     exit "$RC"
 fi
 if [ -n "$NEXT" ]; then
-    say "link ended cleanly: handing the run to $NEXT"
+    say "link ended cleanly at step $STEP1: handing the run to $NEXT"
+    queue_again "$RECHECK" "to look again later"
 else
-    say "link ended cleanly before the end of training; the next queued link resumes from the checkpoint"
+    say "link ended cleanly before the end of training (step $STEP0 to $STEP1); the next queued link resumes from the checkpoint"
+    carry_on
 fi
 exit 0

@@ -165,7 +165,9 @@ A real link on one card proves the rest.
 
 **5.3 Proxy A/B.** Eleven one-card runs, 2 cores each (index 10 is the plain-mix data arm):
 `sbatch -A $A --cpus-per-task=2 --mem=32G --array=0-10 slurm/aces/proxy.sbatch`.
-Then `python scripts/proxy_verdict.py --runs runs/proxy`. The rule is fixed in
+Each run has the chain's watchdog (silent for 45 minutes: stopped, exit 6; tested by
+`scripts/test_slurm_proxy.sh`), and a run that stopped early continues when its index is
+submitted again. Then `python scripts/proxy_verdict.py --runs runs/proxy`. The rule is fixed in
 that script. What each verdict changes in `configs/ultra_h100.yaml`:
 
 | Arm adopted | Change |
@@ -192,17 +194,33 @@ writes a weights-only snapshot every 250 steps and keeps the last 20. When it st
 `PAUSED`, and queued links exit on their own.
 
 How the sizes share one run (`slurm/pretrain_chain.sbatch`, tested by `scripts/test_slurm_chain.sh`
-[11] to [20]): the run folder holds `LOCK/owner`, the job that trains. A job that starts and finds a
+[11] to [24]): the run folder holds `LOCK/owner`, the job that trains. A job that starts and finds a
 smaller job training asks it to checkpoint (the same `STOP` file the time limit uses), waits up to
 30 minutes, then carries on from that checkpoint. A job that finds an equal or bigger one training
 exits at once. A lock left by a job the scheduler no longer knows is cleared; a scheduler that does
 not answer is never read as "gone". A watchdog in every link stops a trainer that has logged
 nothing for 45 minutes (exit 6), so a hung process cannot burn the rest of the limit.
 
-A link that ends at its time limit is not replaced automatically: queue the next one with
-`queue_run.sh` (same command). Exit codes: 0 done, paused, handed over or nothing to do; 3 a halt
-file; 4 the trainer in charge did not hand over; 5 the scheduler did not answer; 6 stalled; 7 lost
-the lock.
+**The links keep the queue stocked themselves**, because nobody may be watching (a laptop that
+sleeps takes every local watcher with it). A link queued by `queue_run.sh` is handed that same
+command, and:
+
+- a link that stops at its time limit, stalls or crashes queues one more of its size and lets the
+  waiting links of the other sizes start as soon as they can;
+- a link that finds the run in bigger hands, or hands it to a bigger job, queues itself again
+  for six hours later, so a smaller size is always there to fall back on;
+- a size that already has a link waiting is not queued twice;
+- nothing is queued once the run is finished, paused (`PAUSED`) or halted, when the file
+  `NOQUEUE` is in the run folder, or after three links in a row that made no progress (the
+  count is in `STRIKES`; delete it after fixing the cause).
+
+So the run stops by itself at the pause step and nowhere else. `queue_run.sh` refuses to queue
+a run unless it is told where it stops (`MAXGPT_PAUSE_AT_STEP=...` in front, or `--no-pause`).
+To stop everything by hand: `touch runs/pretrain/NOQUEUE`, then `scancel` the links (`squeue -u
+$USER`). `--once` queues links that do not queue successors.
+
+Exit codes: 0 done, paused, handed over or nothing to do; 3 a halt file; 4 the trainer in charge
+did not hand over; 5 the scheduler did not answer; 6 stalled; 7 lost the lock.
 
 **5.5 The demo model.** Both routes fine-tune on `data/sft.jsonl`, which the data job writes only
 after the last shard. With the build stopped early, make it on its own first (a small CPU job or
