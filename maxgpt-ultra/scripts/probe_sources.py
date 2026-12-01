@@ -72,8 +72,19 @@ def main() -> None:
             bad.append(name)
     if bad:
         print(f"[probe] PROBLEM with: {bad}. Fix the spec in data/prepare.py, or finish the download, before building.")
-        sys.exit(1)
+        _leave(1)
     print("[probe] every source opened and yielded text")
+    _leave(0)
+
+
+def _leave(code: int) -> None:
+    """Exit at once. With many streaming readers still open (95 code files plus the parquet sets) the
+    interpreter's normal shutdown waited forever on their helper threads: on the cluster this script
+    printed its last line and then sat idle for 8.5 hours, holding the whole data job. Nothing here
+    has output left to save, so skip the shutdown."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 if __name__ == "__main__":

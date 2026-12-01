@@ -216,6 +216,11 @@ def main() -> None:
             print(f"[prepare] sft={ns:,} rows, prefs={npf:,} rows")
 
     print("[prepare] done. next:  python gui/server.py --config " + args.config)
+    # Every file is written and closed by now. Leave without the interpreter's shutdown, which can wait
+    # forever on the helper threads of streaming readers that are still open (see scripts/probe_sources.py).
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

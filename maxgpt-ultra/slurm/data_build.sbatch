@@ -48,7 +48,7 @@ say "long-run mix: $MIX; data arms: ${ARM_MIXES:-none}; stage: $STAGE"
 
 # 1) Sources for the long run's mix (about 500 GB), then a 2-minute check that each one opens.
 run python scripts/fetch_sources.py --mix "$MIX" --root "$SRC" --tokens 1.0e11
-run python scripts/probe_sources.py --mix "$MIX" --sources-root "$SRC"
+run timeout 3600 python scripts/probe_sources.py --mix "$MIX" --sources-root "$SRC"
 
 # 2) Proxy shards for the A/B: the first 3.3B tokens of the same stream (also trains the tokenizer
 #    on this mix if tokenizer/maxgpt-ultra.tokenizer.json does not exist yet), then one more set per
@@ -62,7 +62,7 @@ for pair in $ARM_MIXES; do
     arm="${pair%%=*}"; armmix="${pair##*=}"
     if [ ! -f "$DATA/shards_proxy_${arm}_val/meta.json" ]; then
         run python scripts/fetch_sources.py --mix "$armmix" --root "$SRC" --tokens 3.3e9
-        run python scripts/probe_sources.py --mix "$armmix" --sources-root "$SRC"
+        run timeout 3600 python scripts/probe_sources.py --mix "$armmix" --sources-root "$SRC"
         run python scripts/prepare_data.py --config "$CONFIG" --mix "$armmix" --shards-out "$DATA/shards_proxy_${arm}" \
             --max-tokens 3.3e9 --skip-posttrain
         run python scripts/holdout_shard.py --shards "$DATA/shards_proxy_${arm}" --train "$DATA/shards_proxy_${arm}_train" --val "$DATA/shards_proxy_${arm}_val"
