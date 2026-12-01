@@ -2,6 +2,10 @@
 # Tests slurm/pretrain_chain.sbatch under plain bash with a stand-in for the training launcher.
 # Run from maxgpt-ultra/:  bash scripts/test_slurm_chain.sh
 set -u
+# Start from a clean slate: settings exported by slurm/env.sh in the calling shell (MAXGPT_DATA and
+# friends) would otherwise leak into the script under test and change its defaults.
+for v in $(env | sed -n 's/^\(MAXGPT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+unset SLURM_SUBMIT_DIR STAGE FAKE_MODE 2>/dev/null
 cd "$(dirname "$0")/.." || exit 1
 SCRIPT="$PWD/slurm/pretrain_chain.sbatch"
 T="$(mktemp -d /tmp/mgu_chain_XXXXXX)"
