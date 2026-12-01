@@ -4,11 +4,13 @@ The plan of 30 Nov 2026: start the real 100B-token run on the class's H100 alloc
 20B tokens, and show a chat-tuned copy of that checkpoint the week of 7 Dec. After the presentation
 the same run continues from the untouched checkpoint.
 
-**Status, 1 Dec 2026, noon:** access works, the sources are downloaded (476 GB), the tokenizer and
-the proxy shards are built, and the first 35.3B tokens of the long run's shards exist (353 shards;
-the build was stopped there on purpose, see 5.1). **Nothing has run on an H100 yet**: the proxy runs,
-a one-card speed test and a four-card launch test are queued. Speeds are still estimates. The
-queue turned out to be the hard part; section 2a has the measurements and what they changed.
+**Status, 1 Dec 2026, evening:** access works, the sources are downloaded (476 GB), the tokenizer,
+the proxy shards and the chat data are built, and the first 35.3B tokens of the long run's shards
+exist (353 shards; the build was stopped there on purpose, see 5.1). The first GPU jobs started at
+15:42 CST after 5.5 hours in the queue: the one-card speed test is done (section 2b) and the proxy
+runs are going. The four-card launch test is still waiting, so training on more than one card is
+unproven on this cluster. The queue turned out to be the hard part; section 2a has the measurements
+and what they changed.
 The code is tested on CPU (see "Tests" in `NAIRR.md`, plus the tests named below).
 
 ## 1. What the budget buys
@@ -20,24 +22,26 @@ The code is tested on CPU (see "Tests" in `NAIRR.md`, plus the tests named below
 | A 4x H100 job with 32 cores and 160 GB | 544 SU per hour (136 per GPU-hour) | from the two rows above |
 | On ACES today | 50,000 SU (6,250 credits, 3.1% of the class budget) | allocation page, to confirm with `myproject -m` |
 
-| Share of the class budget | Credits | SU | H100-hours | Tokens at 47,500 per second per GPU |
+| Share of the class budget | Credits | SU | H100-hours | Tokens at the measured 42,000 per second per GPU |
 |---|---|---|---|---|
-| What is on ACES now | 6,250 | 50,000 | 368 | about 63B |
-| 30% | 60,000 | 480,000 | 3,529 | about 600B |
-| 50% | 100,000 | 800,000 | 5,882 | about 1,000B |
+| What is on ACES now | 6,250 | 50,000 | 368 | about 56B |
+| 30% | 60,000 | 480,000 | 3,529 | about 530B |
+| 50% | 100,000 | 800,000 | 5,882 | about 890B |
 
-| Step | SU (estimate) |
+| Step | SU (spent, or estimated from the measured speed) |
 |---|---|
-| Data build, one CPU node for 14 to 20 hours | 1,350 to 1,900 |
-| Launch test (4 H100s for an hour) and a one-card speed test | about 650 |
-| Proxy A/B, 11 single-GPU runs of about 4 hours | about 5,000 to 6,000 |
-| Main run to 20B tokens (23 to 37 hours on 4 H100s) | 12,500 to 20,100 |
-| Demo: decay branch of 5B tokens, three fine-tuning runs, scoring | 7,500 to 9,000 |
-| **Everything up to the presentation** | **about 26,000 to 36,000 (under 2.5% of the class budget)** |
-| Later: 20B to 100B tokens | 50,000 to 80,000 more |
+| Data: the stuck first job, then 35.3B tokens of shards, then the chat data | 1,223 (spent) |
+| One-card speed test | about 90 (spent) |
+| Launch test, 4 H100s for an hour | about 540 |
+| Proxy A/B, 11 single-GPU runs of about 6 hours | about 8,900 |
+| Main run to 20B tokens: 132 card-hours on any job size (136 to 141 SU each) | about 18,200 |
+| Demo: merged weights, two or three fine-tuning runs, scoring (no decay branch) | about 1,500 |
+| **Everything up to the presentation** | **about 30,500 (under 2% of the class budget)** |
+| A decay branch of 5B tokens for the demo, if wanted | about 4,400 more |
+| Later: the rest of the data, and 20B to 100B tokens | about 72,000 more |
 
-The whole 100B run is about 6 to 7% of the class budget. The 50,000 SU on ACES today cover the
-presentation. Continuing to 100B needs the PI to exchange about 6,000 to 10,000 more credits to ACES.
+The whole 100B run is about 89,000 SU, 5.5% of the class budget. The 50,000 SU on ACES today cover the
+presentation and about 20B more. Continuing to 100B needs the PI to exchange about 7,000 more credits to ACES.
 
 ## 2. Why the demo model is a branch
 
@@ -85,6 +89,26 @@ eligible jobs; the estimate from `sshare` is 0.15 at 1.5 times that use (about 1
 
 Check the current state with:
 `squeue -p gpu -t PD -h -o "%Q %u %b %l %r" | sort -rn | head -30`, `sprio -j <job>`, `sshare -U -l`.
+
+## 2b. Speed (measured 1 Dec 2026)
+
+One H100 PCIe (81.6 GB, driver 580.196.07, PyTorch 2.15.0 built for CUDA 13.2), the real model
+and config, `micro_batch: 8`:
+
+| | Tokens per second | Peak GPU memory |
+|---|---|---|
+| 4 cores | 42,000 | 48.3 GB |
+| 2 cores | 41,900 | 47.8 GB |
+| 2 cores, `micro_batch: 16` | does not fit (out of memory at 79 GB) | |
+
+So one card does about 3.6B tokens a day, and 20B tokens is 132 card-hours: 5.5 days on one
+card, 2.8 on two, 1.4 on four if four cards scale (not yet measured here). Two cores per card
+cost nothing. The proxy model (176M) runs at about 152,000 tokens per second, 5.5 hours for its 3B.
+
+The first step of a job took 15 minutes for the real model and 23 for the proxy: `torch.compile`
+tuning its kernels, into a cache in the job's own `/tmp`. A second run in the same job started in
+34 seconds. `slurm/env.sh` now points `TORCHINDUCTOR_CACHE_DIR` at one folder on scratch, so later
+jobs should skip most of that; whether they do is not yet confirmed.
 
 ## 3. Access (Max; no credits)
 
@@ -263,29 +287,29 @@ proves the checkpoint is unchanged. Delete `runs/pretrain/PAUSED` and submit lin
 
 ## 6. Dates
 
-Revised 1 Dec for the measured queue. Speed is still an estimate (37,500 to 60,000 tokens per
-second per H100, so 3.2B to 5.2B tokens a day per card; a published 1B model of the same width
-runs at about 55,000):
+Revised 1 Dec for the measured queue and the measured speed (42,000 tokens per second per card,
+3.6B tokens a day):
 
 | When | What |
 |---|---|
 | Mon 30 Nov | Access, free setup, data job. Done. |
-| Tue 1 Dec | Data to 35B tokens. Proxy runs and the speed test queued at 11:02 CST. |
+| Tue 1 Dec | Data to 35B tokens. Proxy runs queued 10:09 CST; the first three started 15:44 to 16:22 and end near midnight. |
 | Wed 2 Dec, noon | A/B cutoff. The main run is queued in three sizes with the settings the verdict picks. |
-| Sat 5 Dec, noon | The newest milestone becomes the demo checkpoint: about 11B if one card carried the run alone, 20B if two or four cards did for most of it. |
+| Sat 5 Dec, noon | The newest milestone becomes the demo checkpoint: about 10B if one card carried the run alone from Wednesday afternoon, up to 20B if two or four cards did for most of it. |
 | Sat 5 and Sun 6 Dec | Merge (route A) or decay branch (route B), fine-tuning, scoring, copy to the Mac. |
 
-20B tokens is about 117 card-hours: 29 hours on four cards, 58 on two, 5 days on one. Routes A
+20B tokens is 132 card-hours: 33 hours on four cards, 66 on two, 5.5 days on one. Routes A
 and B work from any 5B milestone with the matching branch config. Route B needs the decay-phase
 shards, which do not exist until the data build is finished: without them set
 `train.anneal.optional: true` in the branch config, or use route A.
 
 ## 7. Still unknown
 
-The real speed on an H100, and whether the installed PyTorch build (CUDA 13.2) works with the
-node's driver: both answered by the first GPU job that starts. In case it does not, a second
-environment with the CUDA 12.6 build sits beside the first, and `slurm/env.sh` on the cluster
-switches a job to it when the default build cannot use the GPU. Whether ACCESS service units expire
+Whether four cards give four times one card's speed here (the launch test is still queued), and
+whether the shared compile cache works across jobs. The installed PyTorch build (CUDA 13.2) works
+with the driver on ac045; in case another node's driver is older, a second environment with the
+CUDA 12.6 build sits beside the first, and `slurm/env.sh` on the cluster switches a job to it
+when the default build cannot use the GPU. Whether ACCESS service units expire
 with the Texas A&M fiscal year. How long a 4.4 GB copy through the jump host takes (the documented
 route for large files is the Globus collection "ACCESS TAMU ACES DTN"). Whether the first 6% of
 the NVIDIA High-Quality files is a fair sample of the set (file order not checked).
