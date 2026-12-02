@@ -481,6 +481,52 @@ def main() -> None:
     print(f"  snapshots at steps 4 to 12 (last 5 kept); the mean of 3 matches by hand; refuses too few, refuses to write into the run;"
           f" held-out loss ranks trained ({rows14[0][0]:.3f}) ahead of untrained ({rows14[-1][0]:.3f}) ✓")
 
+    print("\n[15] at a named step the snapshots of that moment are set aside, and outlive the run's own pruning")
+    out15 = OUT + "_keep"
+    keep_cfg = {**tcfg, "weights_every": 2, "weights_keep": 3, "decay_weights_every": 0, "milestone_tokens": 0,
+                "weights_keep_at_steps": [7, 10]}
+    make(out15, cfg=keep_cfg, wipe=True).train(pause_at_step=7)
+    kept15 = os.path.join(out15, "kept", "step_00000007")
+    assert [s for s, _ in snapshots(kept15)] == [2, 4, 6], f"at step 7 the newest three snapshots are 2, 4 and 6: {snapshots(kept15)}"
+    assert [s for s, _ in snapshots(out15)] == [2, 4, 6], "setting snapshots aside must leave the run's own in place"
+    go15 = make(out15, cfg=keep_cfg)
+    assert go15.resume_if_available() and go15.step == 7
+    os.remove(os.path.join(out15, "PAUSED"))
+    go15.train(pause_at_step=12)
+    assert [s for s, _ in snapshots(kept15)] == [2, 4, 6] and [s for s, _ in snapshots(out15)] == [8, 10, 12], "the run's own snapshots have moved on"
+    assert [s for s, _ in snapshots(os.path.join(out15, "kept", "step_00000010"))] == [6, 8, 10], \
+        "a named step that is itself a snapshot step includes its own snapshot"
+    ref15 = OUT + "_keep_ref"
+    make(ref15, cfg={**keep_cfg, "weights_keep_at_steps": []}, wipe=True).train(pause_at_step=6)
+    a15 = torch.load(os.path.join(kept15, "checkpoints", "weights_00000006.pt"), map_location="cpu", weights_only=False)
+    b15 = torch.load(os.path.join(ref15, "checkpoints", "weights_00000006.pt"), map_location="cpu", weights_only=False)
+    assert a15["step"] == 6 and all(torch.equal(a15["model"][k], b15["model"][k]) for k in b15["model"]), \
+        "the file set aside must be the step-6 model, whole"
+    assert not os.path.exists(os.path.join(ref15, "kept")), "nothing is set aside unless a step is named"
+    rows15 = [json.loads(l) for l in open(os.path.join(out15, "metrics.jsonl"), encoding="utf-8") if l.strip()]
+    assert [(r["step"], r["snapshots"]) for r in rows15 if r.get("event") == "weights_kept"] == [(7, 3), (10, 3)], \
+        [r for r in rows15 if r.get("event", "").startswith("weights_")]
+    r15 = subprocess.run([sys.executable, os.path.join(root, "scripts", "merge_weights.py"), "--run", kept15, "--upto", "7",
+                          "--window-steps", "6", "--min-count", "3", "--out", os.path.join(d, "merged15.pt")],
+                         cwd=root, capture_output=True, text=True, timeout=300)
+    assert r15.returncode == 0, r15.stdout + r15.stderr
+    assert torch.load(os.path.join(d, "merged15.pt"), map_location="cpu", weights_only=False)["merged_from"] == [2, 4, 6]
+    more15 = make(out15, cfg=keep_cfg)                    # the run goes on: what was set aside stays as it was
+    assert more15.resume_if_available() and more15.step == 12
+    os.remove(os.path.join(out15, "PAUSED"))
+    more15.train(pause_at_step=16)
+    assert [s for s, _ in snapshots(kept15)] == [2, 4, 6] and [s for s, _ in snapshots(out15)] == [12, 14, 16]
+    out15b = OUT + "_keep_blocked"                        # the folder cannot be made: training must not care
+    shutil.rmtree(out15b, ignore_errors=True)
+    os.makedirs(out15b)
+    open(os.path.join(out15b, "kept"), "w").close()
+    t15b = make(out15b, cfg=keep_cfg)
+    t15b.train(pause_at_step=10)
+    rows15b = [json.loads(l) for l in open(os.path.join(out15b, "metrics.jsonl"), encoding="utf-8") if l.strip()]
+    assert t15b.step == 10 and [r["step"] for r in rows15b if r.get("event") == "weights_keep_failed"] == [7, 10], \
+        "a failure to set snapshots aside is logged each time and the run goes on"
+    print("  snapshots 2, 4, 6 set aside at step 7 and still there at step 16; the averaging script reads them; a blocked folder does not stop the run ✓")
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)

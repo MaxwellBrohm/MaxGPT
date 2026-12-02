@@ -217,6 +217,10 @@ class Trainer:
         self.weights_every = int(tcfg.get("weights_every", 0))
         self.weights_keep = int(tcfg.get("weights_keep", 20))
         self._last_weights_step = -1
+        # At these steps the snapshots that exist are set aside for good (<run>/kept/step_XXXXXXXX), so
+        # a model can still be averaged from them after the run has gone far past: the 20B and 50B
+        # comparison models of a run that does not stop there.
+        self.weights_keep_at = {int(x) for x in (tcfg.get("weights_keep_at_steps") or [])}
         self.eval_every = int(tcfg.get("eval_every", 0))
         # Duty cycle: the share of wall time the cards may work. 0.6 means every step is followed by
         # an idle pause of 2/3 of its own duration, which cuts average power and heat by ~40% with no
@@ -610,6 +614,7 @@ class Trainer:
             if time.time() - self._last_save >= self.autosave_s:
                 self.save()
             self._maybe_save_weights()
+            self._maybe_keep_weights()
         self.save()  # final checkpoint
         self._maybe_save_weights(force=(self.step >= self.total_steps))   # a snapshot at the true end, not at a pause
         if self.is_main and self.step >= self.total_steps:                # tells a job chain there is nothing left to do
@@ -653,6 +658,21 @@ class Trainer:
         if self.is_main:
             for name in names:
                 self.ckpt.keep_copy(name)
+
+    def _maybe_keep_weights(self) -> None:
+        """At a step named in `weights_keep_at_steps`: set the weight snapshots of this moment aside
+        (CheckpointManager.keep_weights). A failure is logged and never stops the training."""
+        if not self.is_main or self.step not in self.weights_keep_at:
+            return
+        name = f"step_{self.step:08d}"
+        try:
+            n = self.ckpt.keep_weights(name)
+            self._log({"step": self.step, "event": "weights_kept", "name": name, "snapshots": n})
+            print(f"[train] step {self.step:,}: {n} weight snapshot(s) set aside in kept/{name}", flush=True)
+        except Exception as e:
+            self._log({"step": self.step, "event": "weights_keep_failed", "error": f"{type(e).__name__}: {e}"[:300]})
+            print(f"[train] WARNING: could not set the weight snapshots aside at step {self.step:,} "
+                  f"({type(e).__name__}: {e}); training goes on", flush=True)
 
     def _maybe_save_weights(self, force: bool = False) -> None:
         """Rank 0 writes a weights-only snapshot on the decay-phase cadence, on the whole-run cadence

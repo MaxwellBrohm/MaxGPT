@@ -267,10 +267,16 @@ did not hand over; 5 the scheduler did not answer; 6 stalled; 7 lost the lock.
 **5.5 The demo model.** Both routes fine-tune on `data/sft.jsonl`, which the data job writes only
 after the last shard. With the build stopped early, make it on its own first (a small CPU job or
 the login node): `python scripts/prepare_data.py --config configs/ultra_h100.yaml --posttrain-only`.
-Route A:
+The comparison points are 20B, 50B and 100B tokens (Max, 1 Dec), and nothing in between is
+benchmarked or fine-tuned. The run does not stop at 20B or 50B, and it keeps only its newest 20
+weight snapshots, so at steps 19,072 and 47,680 it sets the snapshots of that moment aside in
+`runs/pretrain/kept/step_000XXXXX/` (`weights_keep_at_steps`; hard links, 88 GB each). Route A
+reads that folder like a run's own. The full checkpoints `milestone_00019072.pt` and
+`milestone_00047680.pt` are kept as well, for the benchmark suite and for route B.
+Route A, for 20B (for 50B put 47680 in both places):
 
 ```bash
-python scripts/merge_weights.py --run runs/pretrain --upto 19072 --window-steps 1000,2000,4000 --out-dir runs/demo_merge
+python scripts/merge_weights.py --run runs/pretrain/kept/step_00019072 --upto 19072 --window-steps 1000,2000,4000 --out-dir runs/demo_merge
 MAXGPT_SFT_INIT=runs/demo_merge/merged_00002000.pt MAXGPT_SFT_OUT=runs/sft_merge MAXGPT_SFT_LR=2e-4 MAXGPT_SFT_WARMUP=0 \
 MAXGPT_SFT_DECAY=0.5 MAXGPT_SFT_SHAPE=linear sbatch -A $A -J sft-merge slurm/aces/sft.sbatch
 ```

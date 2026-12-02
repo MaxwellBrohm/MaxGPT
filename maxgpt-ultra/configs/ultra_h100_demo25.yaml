@@ -13,3 +13,4 @@ train:
   milestone_tokens: 0         # a side run needs no far rollback points
   keep_decay_start: false     # it starts AT its decay start; the source checkpoint is that file already
   decay_weights_every: 1000   # weights-only snapshots through the decay, for averaging and for a fallback
+  weights_keep_at_steps: []   # the main run sets snapshots aside at 20B and 50B; a side run has nothing to set aside

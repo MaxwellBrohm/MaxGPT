@@ -82,6 +82,23 @@ class CheckpointManager:
                 pass
         return path
 
+    def keep_weights(self, name: str) -> int:
+        """Set the weights-only snapshots that exist right now aside in <run>/kept/<name>/checkpoints/,
+        where pruning never looks: hard links where the filesystem allows them (no extra space until
+        the originals are pruned), copies otherwise. Returns how many are there afterwards.
+        `scripts/merge_weights.py --run <run>/kept/<name>` reads that folder like a run's own."""
+        dst_dir = os.path.join(os.path.dirname(os.path.abspath(self.dir)), "kept", name, "checkpoints")
+        os.makedirs(dst_dir, exist_ok=True)
+        for src in sorted(glob.glob(os.path.join(self.dir, "weights_*.pt"))):
+            dst = os.path.join(dst_dir, os.path.basename(src))
+            if os.path.exists(dst):
+                continue
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+        return len(glob.glob(os.path.join(dst_dir, "weights_*.pt")))
+
     def keep_copy(self, name: str) -> str | None:
         """A permanent copy of the latest full checkpoint as <name>.pt, which pruning never touches
         (milestones for rolling far back, and the branch point at the start of the LR decay). A hard
