@@ -110,6 +110,38 @@ tuning its kernels, into a cache in the job's own `/tmp`. A second run in the sa
 34 seconds. `slurm/env.sh` now points `TORCHINDUCTOR_CACHE_DIR` at one folder on scratch, so later
 jobs should skip most of that; whether they do is not yet confirmed.
 
+## 2c. The data stream (checked 1 Dec 2026)
+
+Training reads the shards in order, so the stream has to be the same blend from start to end.
+
+**Between sources it is.** Every document is drawn from the source that is furthest behind its
+share of the tokens (`MixedStream._pick`), so the shares hold at every point, not only on
+average. Measured: the first 3.3B tokens and the first 35.3B tokens both match the ten targets
+to 0.01 point, and three 3M-token slices (at 0.1B, 19.0B and 34.9B) each hold about 3,000
+documents of about the same rough makeup.
+
+**Within sources**, read from the files' own columns at the start, at the 20B mark and at the
+100B mark of what the run will use:
+
+| Source | Share | Order of its files |
+|---|---|---|
+| dclm-baseline | 20% | shuffled: URLs and scores alike everywhere |
+| Nemotron-CC-v2, three sets | 28% | none visible: same lengths and vocabulary in files 0, 19 and 48 (the files carry no URL or date) |
+| stack-edu-code | 12% | 95 files read in turn, one row from each |
+| finemath, infiwebmath | 8% | crawl years 2013 to 2024 mixed everywhere |
+| finewiki-en | 5% | each file is a cross-section of Wikipedia, with a few 1,000-row pockets sorted by title |
+| cosmopedia-v2 | 3% | audiences, formats and seed sources mixed everywhere |
+| fineweb-edu-dedup | 24% | **in crawl-date order**: CC-MAIN-2013-20 at the start, 2015-40 at the 20B mark, 2016-44 at the 100B mark |
+
+So a quarter of the stream moves forward in crawl date as the run goes. It is the same kind of
+page throughout (median length 2,700, 3,000 and 2,500 characters at the three marks), but the run
+never reads an educational web page crawled after 2016; later material comes from the other
+sources. Left as it is, because the first 35B tokens are built this way: mixing the years for the
+rest would change the stream partway through and cost a rebuild.
+
+The one change of blend that is meant: from 80B tokens on, 40% of each step comes from the
+decay-phase mix (`train.anneal`).
+
 ## 3. Access (Max; no credits)
 
 1. Sign in at https://portal-aces.hprc.tamu.edu with the ACCESS account. Utilities, then **sshca**.
@@ -335,8 +367,7 @@ with the driver on ac045; in case another node's driver is older, a second envir
 CUDA 12.6 build sits beside the first, and `slurm/env.sh` on the cluster switches a job to it
 when the default build cannot use the GPU. Whether ACCESS service units expire
 with the Texas A&M fiscal year. How long a 4.4 GB copy through the jump host takes (the documented
-route for large files is the Globus collection "ACCESS TAMU ACES DTN"). Whether the first 6% of
-the NVIDIA High-Quality files is a fair sample of the set (file order not checked).
+route for large files is the Globus collection "ACCESS TAMU ACES DTN").
 
 Answered since 29 Nov: the proxy carried 510 GB from Hugging Face without trouble; the Python
 module is `GCCcore/13.3.0 Python/3.12.3`; every source opens with the field `text`; a job's script
