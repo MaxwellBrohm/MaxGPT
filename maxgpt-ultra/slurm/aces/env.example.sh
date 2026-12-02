@@ -6,6 +6,16 @@ module purge
 module load WebProxy                         # compute nodes have no internet except through this proxy
 module load GCCcore/13.3.0 Python/3.12.3     # EDIT: any Python 3.10+ that `module spider Python` lists on ACES
 source "$SCRATCH/maxgpt-venv/bin/activate"   # EDIT if the virtual environment lives elsewhere (never in $HOME: 10 GB, 10,000 files)
+# Optional second environment with a PyTorch built for an older CUDA (make it the same way, install
+# e.g. `torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126`, then `touch` its READY file).
+# A GPU job switches to it by itself when the default build cannot use the card on its node.
+if [ -n "${SLURM_JOB_ID:-}" ] && [ -n "${CUDA_VISIBLE_DEVICES:-}" ] && [ -f "$SCRATCH/maxgpt-venv-cu126/READY" ]; then
+    if ! python -c "import torch; torch.zeros(1, device='cuda')" >/dev/null 2>&1; then
+        echo "[env] the default PyTorch build cannot use this node's GPU: switching to the CUDA 12.6 build"
+        deactivate 2>/dev/null
+        source "$SCRATCH/maxgpt-venv-cu126/bin/activate"
+    fi
+fi
 
 # Big files. The repository should sit in the allocation's 5 TB project space (/scratch/group/<project>/<you>),
 # not in $HOME and not in the 1 TB personal scratch. Keep the folder private: chmod 700 it once, because
