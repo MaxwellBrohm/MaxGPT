@@ -238,6 +238,28 @@ that script. What each verdict changes in `configs/ultra_h100.yaml`:
 
 If the A/B is not finished by the cutoff in section 6, launch the config as committed.
 
+**What was decided, 2 Dec 2026.** Four of the eleven runs had finished when the queue stopped
+serving this account (section 2a: on 2 Dec about 100 jobs of users with two to three times our
+fair share were ahead, and nothing of ours started for 22 hours). Held-out loss, mean of the last
+three evaluations, and benchmark average:
+
+| Run | Held-out loss | Benchmark average |
+|---|---|---|
+| `base` (3e-4), seed 0 | 2.7923 | 0.4124 |
+| `base` (3e-4), seed 1 | 2.7898 | see `runs/proxy/base_s1/suite.json` |
+| `lr_1e-3` | 2.7335 | 0.4112 |
+| `lr_2e-3` | 2.7241 | 0.4184 |
+
+The rule fixed beforehand needs three baseline seeds, and the third had not started. The run was
+launched on two: their spread is 0.0025, both higher rates beat their mean by more than twenty
+times that with the benchmark average intact, and `lr_2e-3` beats `lr_1e-3` by 0.009. By the
+table above that sets `lr: 1.0e-3`, `weight_decay: 0.03`. This is a departure from the rule as
+written (two seeds, not three), made because waiting had become open-ended. The other arms
+(`peri_ln`, `peri_ln_noscale`, `relu2`, `lr_2e-4`, `lr_4.5e-4`, `plainmix`, the third seed) stay
+queued at low priority and are reported when they finish; they ran at 3e-4, so a win there would
+not have been stacked on 1e-3 untested in any case. The fine-tuning rates in 5.5 were written for
+a 3e-4 peak and should be scaled with the new one.
+
 **5.4 The main run**, queued in three job sizes at once, with a pause step:
 
 ```bash
