@@ -220,6 +220,7 @@ both. Ours, read on 3 Dec:
 | Job | Cores held | Cores busy on average | Billed core-hours |
 |---|---|---|---|
 | data build, 35B tokens in 4 h | 96 | 6.7 (27 CPU-hours in all) | 388 |
+| the rest of that build on 4 Dec: 64.7B tokens in 8.6 h, then 8.0B decay-phase tokens in 2.8 h | 8 | 3.2 (36 CPU-hours in all) | 91 |
 | the first data job, which hung after its downloads | 96 | 0.04 | 835 |
 | proxy training run, 6 h | 2 | 1.0 | 12 |
 | speed test of the real model, 40 min | 4 | 1.2 | 2.7 |
@@ -227,7 +228,9 @@ both. Ours, read on 3 Dec:
 The data build is one Python process that reads, mixes and packs on a single thread and hands
 only the tokenizing to the other cores, so 96 cores bought almost nothing over 8: the same
 build on 8 cores would have been billed about 100 core-hours instead of 1,223, and the account
-would never have crossed the cliff. A training process keeps about one core busy (half of it
+would never have crossed the cliff. (Measured on 4 Dec: on 8 cores the build wrote 2.1M tokens a
+second against 2.4M on 96, used 51 of the 96 GB it asked for, and was billed 91 core-hours for
+twice as many tokens.) A training process keeps about one core busy (half of it
 in the driver, waiting on the card).
 
 **The scheduler's own estimates are not predictions.** `sbatch --test-only` said a four-card job
@@ -263,6 +266,14 @@ for one job moved between 5 PM, 2 AM and 5 AM during one afternoon; the job star
 - `sbatch --test-only` from inside a job fails ("allocation failure"). A real `sbatch` from
   inside a job works, and the child gets its own cores, memory and `TMPDIR`. A job script can
   therefore queue its successor.
+- `sbatch --test-only` is still the way to ask whether the scheduler accepts a request without
+  submitting it (its start estimate is worth nothing, see section 5). The site refuses a request
+  that names neither `--nodes` nor `--ntasks` ("either --ntasks, or --ntasks-per-node, or --nodes
+  should be provided"), and an H100 request without `-p gpu` gets "Requested node configuration
+  is not available" (the default partition is `cpu`). Both read like an answer to the question
+  and are not: run the same request once without the thing being tested.
+- `--exclude` takes nodes of any partition, and one name that is no node fails the whole
+  submission ("Invalid node name specified").
 - Slurm keeps a copy of the script that was submitted, but whatever that script `exec`s or
   sources is read when the job **starts**. With thin header scripts that `exec` the real one, a
   `git pull` changes what every waiting job will run. That is handy and dangerous.
@@ -329,6 +340,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | A cost table said eight Intel cards cost 780 SU per billion tokens. The figure multiplied the one-card speed by eight and was written before eight cards were measured. The real figure is 1,290. | a wrong answer to the project's owner, corrected the next day | A number computed from a model of the system is labelled as such until the measurement exists, and replaced when it does. |
 | To speed up the exchange between cards, a oneCCL setting that makes the cards read each other's memory was tried on a shared node (`CCL_SYCL_FORCE_PCIE=1`). One card was lost and stayed lost, for everyone. | one GPU of a shared node out of service, and a report to the help desk | On shared hardware, try only what the vendor documents for that hardware. A "force" switch found in a library's source is not that. |
 | The check before training passed a node that showed seven of its eight cards. | none (found by hand the same hour) | A check counts what it expects. Testing only what it can see is not enough. |
+| The node with the lost card was added to the waiting jobs with `scontrol update ... ExcNodeList`. Two of them started that afternoon, saw the run in better hands and queued themselves again from their own environment, which did not have it. | none (seen 45 minutes later, before a job landed there) | A setting that must outlive a job goes in the file every job reads at its start (`slurm/env.sh`). What is written into one job dies with that job. After changing a waiting job, look at the next job it queues. |
 
 ## 9. What can be copied from this repository
 
@@ -365,6 +377,10 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 - Several Intel cards in one job pay for every optimizer step with an exchange through host
   memory: about one second per GB of gradient on eight cards (section 11). A small model has a
   small gradient, but it also has short steps, so measure before believing a card count.
+- Keep an array off the nodes with a known bad card (`--exclude=ac089,ac024` on 4 Dec 2026;
+  section 11 says how each was found). A faulty node is idle more often than the others, so
+  short jobs are sent to it first, and a check of the card at the start of every job
+  (`scripts/gpu_preflight.py`, two seconds) turns a hung or missing card into a clean failure.
 
 ## 11. The Intel GPU nodes (the `pvc` partition)
 
@@ -545,6 +561,16 @@ ready", exit code 0), and a job of eight processes would have died at its eighth
 `--expect` overrides the count. The card did not come back by itself. The node needs the
 site's staff, so tell them, and keep the run's links off the node until they have
 (`MAXGPT_EXCLUDE`, and `scontrol update JobId=<id> ExcNodeList=...` for jobs already queued).
+
+**A faulty node is the one the scheduler offers first.** Jobs die on it at once or stay away, so
+it sits idle while the good nodes are busy. Two and a half hours after the card was lost, ac024
+was idle and `sbatch --test-only` named it for a one-card job; with the node excluded the same
+request was given ac039. So the list of nodes to avoid has to be right for every job a run will ever queue,
+and that includes the ones its jobs queue themselves. Here a link hands its environment on to
+its successors, and a node added to a waiting job with `scontrol` is in that job's own list
+only: the links it queued that afternoon did not have it. The list now lives in `slurm/env.sh`
+on the cluster (`export MAXGPT_EXCLUDE="ac089,ac024"`), which every link reads when it starts,
+whatever it inherited. Take the node out again when the staff have repaired it.
 
 **Looking at the cards without any vendor tool.** `xpumcli` is installed, but two files are
 enough: `/sys/class/drm/card<N>/gt_act_freq_mhz` is 0 while a card idles, and

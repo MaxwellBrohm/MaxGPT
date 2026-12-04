@@ -65,4 +65,11 @@ export MAXGPT_DRYRUN_STEPS="${MAXGPT_DRYRUN_STEPS:-2}"
 # place in the ACES queue is its account's core-hours and nothing else, and a training process keeps about one
 # core busy (docs/aces_field_notes.md, section 5).
 export MAXGPT_CORES_PER_GPU="${MAXGPT_CORES_PER_GPU:-1}"
+# Nodes no link may be given, with commas between them (slurm/aces/queue_run.sh passes the list to sbatch): a
+# node with a card that hangs or is gone. Set here and from nothing else, like the cache and the check above:
+# a link queues its successors with the environment it has, and it reads this file first, so a node written
+# here is avoided by every link queued from then on, whatever was exported when the first one was submitted.
+# Use real node names (sbatch refuses a submission over one name it does not know). Jobs that are already
+# waiting keep the list they were queued with: scontrol update JobId=<id> ExcNodeList=<its list>,<node>.
+# export MAXGPT_EXCLUDE="ac089,ac024"         # EDIT: no line at first; the nodes found faulty, as they are found
 # If Hugging Face downloads stall behind the proxy, try:  export HF_HUB_DISABLE_XET=1

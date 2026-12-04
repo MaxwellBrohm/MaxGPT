@@ -18,6 +18,13 @@ gradient is 6.6% faster and is in `configs/ultra_pvc.yaml`; a link uses it from 
 A test with a oneCCL setting that lets the cards read each other's memory cost node ac024 one of
 its cards: reported to the help desk, the setting is not to be used, new links keep off ac024, and
 the card check now fails a node that shows fewer cards than the job was given.
+**4 Dec, 14:10 CST: the data is complete and the stop at 35B is gone.** The build finished
+(100.0B tokens of pretraining shards, 99.9B of them in the training list, and the 8.0B
+decay-phase tokens in `data/shards_anneal`; 5.1). Every shard file has the size its list says,
+and `runs/pretrain/PAUSE_AT` holds `none`: a link that starts from now on trains to the end of
+the run, which reads 92.2B tokens of the one stream and 7.8B of the other. The nodes no link may
+be given are set in the cluster's `slurm/env.sh` from now on (5.4): two links that queued
+themselves again that afternoon had lost ac024 from their lists.
 Before that: access works, the sources are downloaded (476 GB), the tokenizer, the proxy shards
 and the chat data are built, and the first 35.3B tokens of the long run's shards exist (353
 shards; the build was stopped there on purpose, see 5.1). Four of the eleven proxy runs finished
@@ -256,6 +263,11 @@ presentation; since 4 Dec the run trains at 5B tokens a day and reaches the last
 build only writes new shard files and its own `progress.json`, the training list is replaced in
 one move at the end and only ever grows, and the chat data that is already there is left alone
 (`scripts/test_slurm_data.sh`). When the list has grown, move the run's stopping point (5.4).
+Done on 4 Dec: the job ran from 02:26 to 13:50 CST on 8 cores (96 GB asked, 51 GB used at most,
+91 core-hours billed, 3.2 cores busy on average). It wrote the remaining 64.7B tokens in 8 h 33 min
+(2.1M tokens a second), replaced the training list (1,000 shards, 99.9B tokens; the first shard
+stays the validation set) and built the decay-phase shards in 2 h 48 min (81 shards, 8.0B tokens;
+their chat share took four passes over `data/sft.jsonl`). The stop was taken away that afternoon.
 Training may start before the build ends. Once `data/shards/progress.json` lists 230 or more shards:
 
 ```bash
@@ -336,8 +348,20 @@ The same run on the Intel cards (2d), which is where it trains since 4 Dec:
 
 ```bash
 export MAXGPT_EXCLUDE=ac089,ac024   # nodes to keep off: a card of ac089 hung on 4 Dec, a card of ac024 was lost the same day
-MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh --pvc -A $A 8 4@1-00:00:00 2@12:00:00 1@6:00:00
+bash slurm/aces/queue_run.sh --no-pause --pvc -A $A 8 4@1-00:00:00 2@12:00:00 1@6:00:00
 ```
+
+**The nodes to keep off are listed in `slurm/env.sh` on the cluster** (`export MAXGPT_EXCLUDE="..."`,
+set there and from nothing else; `slurm/aces/env.example.sh` has the line). A link queues its
+successors with the environment it has, and it reads that file when it starts, so a node written
+there is avoided by every link queued from then on. The list in front of the command above
+reaches only the links that command queues. Jobs that are already waiting keep the list they
+were queued with: `scontrol update JobId=<id> ExcNodeList=<its list>,<node>` for each, and that
+alone is not enough, because the next link such a job queues does not have it. (On 4 Dec ac024
+was added to two waiting links that way; both queued themselves again that afternoon without
+it, and a one-card job asked for at that moment would have been put on ac024, which sat idle
+because of its fault.) Use real node names: sbatch refuses a whole submission over one name it
+does not know ("Invalid node name specified"). A node of the other partition in the list is fine.
 
 `--pvc` links are named `maxgpt-ultra-p<GPUs>`, train from `configs/ultra_pvc.yaml`, and count
 each card for what it measured beside an H100 (31 hundredths for one card, 20 each for eight).
@@ -348,6 +372,9 @@ long ones.
 
 The plan of 30 Nov paused at 20B tokens (step 19,072). On 1 Dec the due date turned out to be
 14 Dec and the pause moved to 35.0B (step 33,376): as far as the data built so far reaches.
+On 4 Dec the rest of the data was built and the stop taken away: `runs/pretrain/PAUSE_AT` holds
+`none`, and the run goes to its end at 100B. That file has to stay where it is: the links queued
+before then still carry step 33,376 and hand it on to their successors.
 Every 5B tokens the run keeps a permanent checkpoint (`milestone_00019072.pt` is 20.0B),
 so the 20B model is still there to compare with later ones. The run writes a weights-only snapshot
 every 250 steps and keeps the last 20, and a full checkpoint every 15 minutes and whenever it is
@@ -408,7 +435,8 @@ So the run stops by itself at the pause step and nowhere else. `queue_run.sh` re
 a run unless it is told where it stops (`MAXGPT_PAUSE_AT_STEP=...` in front, or `--no-pause`).
 The pause step is also what keeps the run inside the data that exists: the loader starts over at
 the first shard when it runs out, so never set it past the tokens in `data/shards_train`
-(35.2B on 1 Dec: step 33,376 is 35.0B).
+(35.2B on 1 Dec, when step 33,376 was 35.0B; 99.9B since 4 Dec, of which the whole run reads
+92.2B, beside 7.8B of the 8.0B decay-phase tokens: the finished data needs no stop).
 
 **Moving the pause step of a run that is under way.** Every link hands its own setting on to its
 successors, so the queue alone would keep the old step for ever. A file does it instead:
@@ -498,23 +526,20 @@ about 5.2B, so 20B tokens is about four days on the eight Intel cards the run ha
 | Wed 2 and Thu 3 Dec | Nothing started (2a). |
 | Thu 3 Dec, night | The run requeued with 55-minute links beside the long ones (5.4). The trainer ported to the Intel cards (2d). |
 | Fri 4 Dec, 00:21 CST | **The run started**, on one Intel card; on eight from 01:06. |
-| about Tue 8 Dec | 20B tokens, if the run keeps eight Intel cards (less with fewer: 2d). |
-| about Thu 10 Dec | 35.0B tokens, the pause step: as far as the built data reaches (5.1). |
+| Fri 4 Dec, 14:10 CST | The data is complete (5.1) and the stop at 35.0B is gone: the run goes on to 100B. |
+| about Mon 7 Dec, evening | 20B tokens, if the run keeps eight Intel cards: it was at 2.9B on 4 Dec at 14:00 CST and did 5.4B a day measured over that day (less with fewer cards: 2d). |
+| about Sat 12 Dec, night | 50B tokens at the earliest, and only without a single gap: too close to the demo to count on. |
 | Sat 12 Dec, night | The newest 5B milestone becomes the demo checkpoint, whatever it is. |
 | Sun 13 Dec | Merge (route A) or decay branch (route B), fine-tuning, scoring, copy to the Mac. |
 | Mon 14 Dec | Presentation. |
 
 Routes A and B work from any 5B milestone with the matching branch config. Route B needs the
-decay-phase shards, which do not exist until the data build is finished: without them set
-`train.anneal.optional: true` in the branch config, or use route A.
+decay-phase shards, which exist since 4 Dec (`data/shards_anneal`, 8.0B tokens).
 
 ## 7. Still unknown
 
 Whether four H100s give four times one card's speed here (no multi-card H100 job has started
-yet; on the Intel cards four give 3.5 times and eight give 5.1 times, section 2d). Whether whole Intel nodes are as easy to get in the
-daytime as at night. Whether the run can keep going past 35B tokens without a stop: the data
-build for 35B to 100B has to finish before the run gets there (about 10 Dec at this speed), and
-it costs core-hours (5.1, 2a). The installed PyTorch build (CUDA 13.2) works
+yet; on the Intel cards four give 3.5 times and eight give 5.1 times, section 2d). The installed PyTorch build (CUDA 13.2) works
 with the driver on ac045; in case another node's driver is older, a second environment with the
 CUDA 12.6 build sits beside the first, and `slurm/env.sh` on the cluster switches a job to it
 when the default build cannot use the GPU. Whether ACCESS service units expire
@@ -528,4 +553,8 @@ Answered on 4 Dec: the shared compile cache works across jobs (on the Intel card
 15 to 60 seconds after its model is built); a 9.15 GB checkpoint is written without a visible dip
 in the logged speed; a hand-over from one link to another (one card to eight) cost 75 seconds
 from the request to the new link's start, plus that link's own start-up; a benchmark pass for
-the real model takes 98 seconds on one Intel card.
+the real model takes 98 seconds on one Intel card; whole eight-card Intel nodes were to be had
+by day as well (five test jobs started within seconds, though another user's one-card job can
+hold the last free one for hours), whole four-card nodes were scarce; the
+data build for 35B to 100B took 11.4 hours on 8 cores (91 core-hours), so the run goes on past
+35B without a stop.

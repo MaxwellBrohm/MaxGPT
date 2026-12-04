@@ -59,7 +59,10 @@
 # MAXGPT_EXCLUDE names nodes that no link may run on, as a list with commas the way sbatch takes it
 # (on 4 Dec 2026 the first card of one node hung on every operation; slurm/pretrain_chain.sbatch
 # checks a job's cards before it takes a run over, but a job that never lands there loses nothing).
-# The links hand the list on to their successors.
+# A link hands on the list it has when it queues its successors, and it has read slurm/env.sh by
+# then: a list that is to last is set in that file (slurm/aces/env.example.sh), where every link
+# queued from then on gets it. A node added only to a waiting job (scontrol update ... ExcNodeList)
+# is forgotten by the links that job queues: on 4 Dec 2026 two links lost a node that way.
 #
 # The links call this script themselves when MAXGPT_REQUEUE names it (slurm/pretrain_chain.sbatch):
 #   MAXGPT_BEGIN=now+6hours   the new link may not start before then (a later look at a run in better hands)

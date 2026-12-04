@@ -539,6 +539,24 @@ A=$!
 until_true '[ -f "$T/r24b/LAUNCHED" ]' || fail "r24b: never started"
 touch "$T/r24b/STOP"; wait "$A"
 [ ! -e "$T/sb.log" ] && grep -q "a 2-GPU link is already waiting (job 610): not queueing another" "$T/r24b.log" || fail "r24b: $(cat "$T/sb.log" 2>&1) $(cat "$T/r24b.log")"
+# The nodes no link may be given: a link hands on the list it was queued with (r24c), and when the settings
+# file it reads at its start names a list, that one, whatever the link was queued with (r24d). The second is
+# what keeps a node off a run for good: a node added only to a waiting job is not in what that job hands on.
+rm -f "$T/sq3/name_maxgpt-ultra-g2"
+for case in "r24c||nOld" "r24d|nA,nB|nA,nB"; do
+    r="${case%%|*}"; rest="${case#*|}"; infile="${rest%%|*}"; want="${rest#*|}"
+    rm -f "$T/sb.log" "$T/sb.log.env" "$T/slurm/env.sh"; mkdir -p "$T/$r"
+    [ -n "$infile" ] && echo "export MAXGPT_EXCLUDE=\"$infile\"" > "$T/slurm/env.sh"
+    ( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq3" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_ROOT="$T" MAXGPT_LAUNCH="$T/fake_launch.sh" $FAST \
+      MAXGPT_RUN="$r" MAXGPT_GPUS=2 FAKE_MODE=train FAKE_STEP=12 MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_EXCLUDE=nOld "MAXGPT_REQUEUE=bash slurm/aces/queue_run.sh -A acct9" && exec bash "$SCRIPT" ) > "$T/$r.log" 2>&1 &
+    A=$!
+    until_true '[ -f "$T/$r/LAUNCHED" ]' || { rm -f "$T/slurm/env.sh"; fail "$r: never started: $(cat "$T/$r.log")"; }
+    touch "$T/$r/STOP"; wait "$A"; rc=$?
+    rm -f "$T/slurm/env.sh"                                          # the other tests run without a settings file
+    [ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] || fail "$r: rc=$rc $(cat "$T/sb.log" 2>&1) $(cat "$T/$r.log")"
+    sbhas "2|19072| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 --signal=B:USR1@900 --exclude=$want slurm/aces/pretrain.sbatch "
+    grep -q "^excl=$want job=" "$T/sb.log.env" || fail "$r: the successor must be handed the list '$want': $(cat "$T/sb.log.env")"
+done
 
 echo "[25] a job that knows its time limit signs the lock with it, and the run goes to the job that can train it for longer"
 mkdir -p "$T/r25a"; t0=$(date +%s); bg r25a MAXGPT_RUN=r25a MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=1000; A=$BG
