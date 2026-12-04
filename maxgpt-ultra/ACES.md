@@ -14,7 +14,9 @@ The H100 links stay queued; the run goes to whichever job can train it best (5.4
 **4 Dec, afternoon.** Measured where a step's time goes on eight Intel cards: the exchange of the
 gradient takes 4.6 of 16.4 seconds, because the cards have no link to each other and everything
 goes through host memory (`docs/aces_field_notes.md`, section 11). One DDP bucket for the whole
-gradient is 6.6% faster and is in `configs/ultra_pvc.yaml`; a link uses it from its next start.
+gradient is 6.6% faster. It was put into `configs/ultra_pvc.yaml` and taken out again the same
+afternoon, before any link used it, until an exchange of one 4.2 GB piece is proven exact
+(the two-node test of 4 Dec got a wrong value from a piece that size; field notes, section 11).
 A test with a oneCCL setting that lets the cards read each other's memory cost node ac024 one of
 its cards: reported to the help desk, the setting is not to be used, new links keep off ac024, and
 the card check now fails a node that shows fewer cards than the job was given.

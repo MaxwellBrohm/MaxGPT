@@ -428,10 +428,14 @@ out of memory), through the real trainer, tokens per second:
   micro-steps of 0.69 seconds, 4.6 seconds for the exchange of the gradient, 0.7 for the
   optimizer and 0.02 for clipping. The exchange is the part that does not shrink with more
   cards. It grows (the table after this list).
-- With one DDP bucket for the whole gradient (`ddp_bucket_mb: whole` in the config, in
-  `configs/ultra_pvc.yaml` since 4 Dec) a micro-step takes 0.63 seconds and the step 15.4: 68,100
-  tokens per second against 63,900 with the same loss, measured twice. PyTorch's 25 MB buckets
-  and every size up to 1,000 MB are the slow case. Not measured on two or four cards.
+- With one DDP bucket for the whole gradient (`ddp_bucket_mb: whole` in the config) a micro-step
+  takes 0.63 seconds and the step 15.4: 68,100 tokens per second against 63,900, measured twice.
+  PyTorch's 25 MB buckets and every size up to 1,000 MB are the slow case. Not measured on two or
+  four cards. The setting was put into `configs/ultra_pvc.yaml` on 4 Dec and taken out again the
+  same afternoon, before any link had used it: one piece is 4.2 GB, and what vouched for the
+  exchange of a piece that size was three sampled values per card and "the same loss at step 6".
+  At step 6 the learning rate is a few millionths, so that loss would have been the same with
+  half the gradient missing. See "Two nodes" below for what made this worth a second look.
 - What did not change the speed: `CCL_YIELD`, `CCL_SPIN_COUNT`, `CCL_WORKER_OFFLOAD` and more
   cores than the table says.
 - An evaluation (655,360 tokens in fp32 on the first card) takes about a minute and a half, and
@@ -479,6 +483,31 @@ buffers that stay allocated; `scripts/exchange_bench.py`, 4 Dec, two nodes):
   allocation, one card answered `UR_RESULT_ERROR_DEVICE_LOST` and stayed gone ("A card can be
   gone", below). The setting is not meant for these cards, and a shared node is no place to
   find out which others are not.
+
+**Two nodes (4 Dec, 14:48 CST, four minutes on two whole four-card nodes; first look, being
+followed up).** A process group of eight across two nodes forms at once (`xccl`, one
+`torch.distributed.run` per node with the same rendezvous address). Each node has Ethernet and
+200 Gb InfiniBand (`ib0`, `mlx5_0`). All-reduces on card buffers, values read at both ends:
+
+| Where | Transport | 25 MB | 4,400 MB |
+|---|---|---|---|
+| one four-card node | (inside the node) | 0.001 s | 0.085 s, right at both ends |
+| two nodes, 8 processes | oneCCL's own choice, which is `tcp` | 0.23 s | **wrong at the far end**: 34 where 36 was due, on every process |
+| two nodes | `FI_PROVIDER=tcp` | 0.23 s | wrong the same way |
+| two nodes | `FI_PROVIDER=psm3` | 0.004 s | wrong at the far end: 35 where 36 was due |
+| two nodes | `FI_PROVIDER=verbs;ofi_rxm` | no group: `fi_getinfo` error -61 | |
+
+What this does and does not say. (1) On a four-card node the whole gradient is exchanged in under
+a tenth of a second where an eight-card node takes 4.6: the four-card nodes' cards reach each
+other directly. The trainer's own numbers agree (four cards give 88% of four times one card;
+with a 3.8-second exchange they could not). (2) Across nodes the default transport is useless
+(167 pieces of 25 MB would take 38 seconds a step) and `psm3` looks fast (0.7 seconds a step).
+(3) A single piece above 4 GiB came back wrong across nodes. oneCCL prints
+`CCL_SYCL_ALLREDUCE_SCALEOUT_THRESHOLD: 4294967296` among its settings, so something changes at
+that size. Not yet known: whether the wrong value stays wrong or was read before the library
+had finished (the probe did not wait for the card before reading), whether 25 MB pieces are
+right over their whole length across nodes, and how fast the trainer is on two nodes. The
+trainer was not run: the job script started it only for a transport that passed the probe.
 
 **Cost.** 30.56 SU per card-hour plus `max(cores, memory / 5.08 GB)`. With what the links ask for
 (32 GB plus 24 GB per card; one core per card, sixteen cores for eight cards):
