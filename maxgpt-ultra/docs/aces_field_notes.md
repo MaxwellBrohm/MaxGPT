@@ -120,6 +120,13 @@ Our own jobs on 1 Dec: five one-card jobs started after 5.5 to 6.3 hours; seven 
 at the same minute were still waiting after 13 hours; a one-hour four-card job was still waiting
 after 15 hours. CPU jobs started within seconds to 50 minutes.
 
+Then it got worse: from 1 Dec 16:25 to at least 3 Dec 18:25 (two days) none of our jobs started at all,
+neither the one-card ones nor the bigger ones. About 100 to 140 eligible jobs sat ahead, from users
+with priorities of 224,000 to 301,000 (fair share 0.43 to 0.58) against our 135,000 (0.24), most of
+them submitted in batches of 15 to 39 one-card jobs. Waiting does not close that: age adds about
+3,600 points a day. A class's exchange of credits into ACES, submitted 2 Dec, had posted by the
+evening of 3 Dec.
+
 **Why.** The backfill scheduler plans one day ahead (`bf_window` is the default) while jobs may
 run two, so a long multi-card job gets a reserved start only at the very top of the queue.
 Otherwise each card that frees up goes to one of the couple of hundred one-card jobs waiting.

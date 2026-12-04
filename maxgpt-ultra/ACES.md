@@ -246,7 +246,7 @@ three evaluations, and benchmark average:
 | Run | Held-out loss | Benchmark average |
 |---|---|---|
 | `base` (3e-4), seed 0 | 2.7923 | 0.4124 |
-| `base` (3e-4), seed 1 | 2.7898 | see `runs/proxy/base_s1/suite.json` |
+| `base` (3e-4), seed 1 | 2.7898 | 0.4066 |
 | `lr_1e-3` | 2.7335 | 0.4112 |
 | `lr_2e-3` | 2.7241 | 0.4184 |
 
