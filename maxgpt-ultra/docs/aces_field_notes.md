@@ -415,9 +415,22 @@ out of memory), through the real trainer, tokens per second:
 - A checkpoint of this model is 9.15 GB and is written and read back on one, two, four and eight
   cards; a run started on four cards and a run started on eight log the same loss to five digits.
 
-**Cost.** 30.56 SU per card-hour plus `max(cores, memory / 5.08 GB)`. A billion tokens costs
-about 900 SU on one card with 56 GB and about 780 on eight with 224 GB, against 930 on an H100:
-the same price per token, without the wait.
+**Cost.** 30.56 SU per card-hour plus `max(cores, memory / 5.08 GB)`. With what the links ask for
+(32 GB plus 24 GB per card; one core per card, sixteen cores for eight cards):
+
+| Job | SU per hour | SU per billion tokens |
+|---|---|---|
+| 1 card | 42 | 895 |
+| 2 cards | 77 | 915 |
+| 4 cards | 147 | 905 |
+| 8 cards | 289 | 1,290 at the real run's 62,200 tokens per second (1,200 to 1,230 in the short tests) |
+| 1 H100 (64 GB) | 141 | 930 |
+
+Up to four cards the price per token is the H100's, without the wait. Eight cards cost about 40%
+more per token, because each of the eight gives 64% of what it gives alone: the eight-card job
+buys speed, not economy. (These notes first said 780 SU per billion for eight cards. That figure
+took eight cards for eight times one card and was written before the eight-card speed was
+measured.)
 
 **In use.** The real run started on one of these cards on 4 Dec at 00:21 CST and was handed to
 eight at 01:06 by the links themselves: the eight-card link checked its cards, trained two steps

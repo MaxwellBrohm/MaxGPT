@@ -152,8 +152,10 @@ same tokens and the same data windows per step), through the trainer:
 | 4 | 4 | 45,200 | 3.9B | 5.1 days |
 | 8 | 16 | 64,000 to 67,000 | 5.5B | 3.6 days |
 
-Eight Intel cards are worth about one and a half H100s, cost the same per token, and started
-within a minute to an hour on the night they were tried. A job of several cards needs a node to
+Eight Intel cards are worth about one and a half H100s and started within a minute to an hour
+on the night they were tried. One, two or four cards cost what an H100 costs per token (about
+900 SU per billion); eight cost about 40% more (1,290), because each gives 64% of what it gives
+alone. A job of several cards needs a node to
 itself, a card can hang, and eight processes need sixteen cores: `docs/aces_field_notes.md`
 section 11 has all of it.
 
