@@ -477,8 +477,7 @@ decay-phase shards, which do not exist until the data build is finished: without
 ## 7. Still unknown
 
 Whether four H100s give four times one card's speed here (no multi-card H100 job has started
-yet; on the Intel cards four give 3.5 times and eight give 5.1 times, section 2d). How long a
-benchmark pass takes for the real model. Whether whole Intel nodes are as easy to get in the
+yet; on the Intel cards four give 3.5 times and eight give 5.1 times, section 2d). Whether whole Intel nodes are as easy to get in the
 daytime as at night. Whether the run can keep going past 35B tokens without a stop: the data
 build for 35B to 100B has to finish before the run gets there (about 10 Dec at this speed), and
 it costs core-hours (5.1, 2a). The installed PyTorch build (CUDA 13.2) works
@@ -494,4 +493,5 @@ is read from the repository when the job starts, so a `git pull` changes what qu
 Answered on 4 Dec: the shared compile cache works across jobs (on the Intel cards a link trains
 15 to 60 seconds after its model is built); a 9.15 GB checkpoint is written without a visible dip
 in the logged speed; a hand-over from one link to another (one card to eight) cost 75 seconds
-from the request to the new link's start, plus that link's own start-up.
+from the request to the new link's start, plus that link's own start-up; a benchmark pass for
+the real model takes 98 seconds on one Intel card.

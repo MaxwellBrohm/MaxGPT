@@ -406,13 +406,22 @@ out of memory), through the real trainer, tokens per second:
 - What did not change the speed: `CCL_YIELD`, `CCL_SPIN_COUNT`, `CCL_WORKER_OFFLOAD`, more cores
   than the table says, and DDP's bucket size from 25 to 1,000 MB (one 5 GB bucket for the whole
   gradient: 5% faster on eight cards, not adopted yet).
-- An evaluation (655,360 tokens in fp32 on the first card) takes about a minute and a half.
+- An evaluation (655,360 tokens in fp32 on the first card) takes about a minute and a half, and
+  the benchmark pass (5,000 multiple-choice items, bf16, uncompiled) 98 seconds. Both run on the
+  first card while the others wait, and both are far inside the 45 minutes of silence after
+  which a job's watchdog stops its trainer. Time such a pass on one spare card before the run
+  gets there: it is a two-minute job.
 - A checkpoint of this model is 9.15 GB and is written and read back on one, two, four and eight
   cards; a run started on four cards and a run started on eight log the same loss to five digits.
 
 **Cost.** 30.56 SU per card-hour plus `max(cores, memory / 5.08 GB)`. A billion tokens costs
 about 900 SU on one card with 56 GB and about 780 on eight with 224 GB, against 930 on an H100:
 the same price per token, without the wait.
+
+**In use.** The real run started on one of these cards on 4 Dec at 00:21 CST and was handed to
+eight at 01:06 by the links themselves: the eight-card link checked its cards, trained two steps
+in a folder of its own, asked the one-card link to stop, and resumed from that link's checkpoint
+75 seconds after asking. It then trained at 63,000 to 64,000 tokens per second.
 
 **The queue** (the night of 3 to 4 Dec, from `sacct`). Six one-card jobs started within 25
 seconds each, eight two-card jobs within a minute. A job of several cards has to hold a whole
