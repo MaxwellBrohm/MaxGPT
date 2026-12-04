@@ -5,15 +5,16 @@ chat-tuned copy of an early checkpoint (20B tokens if the queue allows) at the p
 is on Mon 14 Dec. The run itself goes on to 100B; 20B, 50B and 100B are the points that get
 compared.
 
-**Status, 3 Dec 2026, night:** access works, the sources are downloaded (476 GB), the tokenizer,
-the proxy shards and the chat data are built, and the first 35.3B tokens of the long run's shards
-exist (353 shards; the build was stopped there on purpose, see 5.1). Four of the eleven proxy runs
-finished on 1 Dec and set the learning rate (5.3). The real run has been in the queue since 2 Dec
-and has not trained a step: from 1 Dec 16:25 CST on, no job of ours started for more than two
-days. The job records show why, and what does start (section 2a): on 3 Dec the run was requeued
-as links of 55 minutes next to the two-day ones (5.4). Training on more than one card is still
-unproven on this cluster; a multi-card link now tries the trainer for two steps before it takes
-the run over. The queue is the hard part; section 2a has the measurements and what they changed.
+**Status, 4 Dec 2026, 01:15 CST: the run is training.** It started at 00:21 CST on one Intel
+GPU and moved to eight Intel GPUs at 01:06 (63,900 tokens per second, about 5.2B tokens a day).
+The H100s never gave it a slot: from 1 Dec 16:25 CST on, no H100 job of ours started (section 2a
+has the reasons). On 3 Dec the trainer was ported to the cluster's other GPUs, the Intel Data
+Center GPU Max 1100 cards of the `pvc` partition (section 2d), where a job starts within minutes.
+The H100 links stay queued; the run goes to whichever job can train it best (5.4).
+Before that: access works, the sources are downloaded (476 GB), the tokenizer, the proxy shards
+and the chat data are built, and the first 35.3B tokens of the long run's shards exist (353
+shards; the build was stopped there on purpose, see 5.1). Four of the eleven proxy runs finished
+on 1 Dec and set the learning rate (5.3).
 The code is tested on CPU (see "Tests" in `NAIRR.md`, plus the tests named below).
 
 ## 1. What the budget buys
@@ -137,6 +138,24 @@ The first step of a job took 15 minutes for the real model and 23 for the proxy:
 tuning its kernels, into a cache in the job's own `/tmp`. A second run in the same job started in
 34 seconds. `slurm/env.sh` now points `TORCHINDUCTOR_CACHE_DIR` at one folder on scratch, so later
 jobs should skip most of that; whether they do is not yet confirmed.
+
+## 2d. The Intel GPUs (measured 3 and 4 Dec 2026)
+
+The `pvc` partition has about a hundred Intel Data Center GPU Max 1100 cards (48 GB). The same
+model and data at `micro_batch: 4` with twice the accumulation (`configs/ultra_pvc.yaml`: the
+same tokens and the same data windows per step), through the trainer:
+
+| Cards | Cores | Tokens per second | Tokens a day | 20B tokens take |
+|---|---|---|---|---|
+| 1 | 1 | 12,900 | 1.1B | 18 days |
+| 2 | 2 | 23,350 | 2.0B | 9.9 days |
+| 4 | 4 | 45,200 | 3.9B | 5.1 days |
+| 8 | 16 | 64,000 to 67,000 | 5.5B | 3.6 days |
+
+Eight Intel cards are worth about one and a half H100s, cost the same per token, and started
+within a minute to an hour on the night they were tried. A job of several cards needs a node to
+itself, a card can hang, and eight processes need sixteen cores: `docs/aces_field_notes.md`
+section 11 has all of it.
 
 ## 2c. The data stream (checked 1 Dec 2026)
 
@@ -300,6 +319,20 @@ kind has its own job name (`maxgpt-ultra-g1`, `maxgpt-ultra-g1-55m`, ...), 2 cor
 is told to stop a tenth of its limit before the end (5 to 15 minutes). The 55-minute links are
 what starts on a busy day (2a); the two-day and multi-card links are in line for a lull.
 
+The same run on the Intel cards (2d), which is where it trains since 4 Dec:
+
+```bash
+export MAXGPT_EXCLUDE=ac089      # nodes to keep off: the first card of ac089 hung on 4 Dec
+MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh --pvc -A $A 8 4@1-00:00:00 2@12:00:00 1@6:00:00
+```
+
+`--pvc` links are named `maxgpt-ultra-p<GPUs>`, train from `configs/ultra_pvc.yaml`, and count
+each card for what it measured beside an H100 (31 hundredths for one card, 20 each for eight).
+The limits are part of the plan: a link's claim on the run is its speed times the time it has
+left, so the kinds that are easy to get again (one card starts within a minute) are given short
+limits and cannot hold the run against a faster job, and the kinds that need a whole node get
+long ones.
+
 The plan of 30 Nov paused at 20B tokens (step 19,072). On 1 Dec the due date turned out to be
 14 Dec and the pause moved to 35.0B (step 33,376): as far as the data built so far reaches.
 Every 5B tokens the run keeps a permanent checkpoint (`milestone_00019072.pt` is 20.0B),
@@ -323,8 +356,8 @@ link of the same kind renews the run once the one in charge is a third of the wa
 limit. A job that does not know its limit (outside Slurm) falls back to "the bigger job wins".
 
 Before a job asks a working trainer to stop, it shows that it can train. `MAXGPT_PREFLIGHT` (set
-in `slurm/env.sh` to `python scripts/gpu_preflight.py --min-free-gb 60`) must pass: every card
-answers and is empty. And with `MAXGPT_DRYRUN_STEPS=2` a job with several cards first runs the
+in `slurm/env.sh` to `python scripts/gpu_preflight.py --min-free-gb 60`, 40 on the Intel cards)
+must pass: every card answers within two minutes and is empty. And with `MAXGPT_DRYRUN_STEPS=2` a job with several cards first runs the
 trainer for two steps in a folder of its own, unless a job of its size has trained this run
 before (`RAN.g<GPUs>` in the run folder). A trial that fails leaves `TRIAL_FAILED.g<GPUs>` and
 the job leaves (exit 8); the trainer in charge never notices. A job that did take the run over
@@ -420,8 +453,8 @@ proves the checkpoint is unchanged. Delete `runs/pretrain/PAUSED` and submit lin
 
 ## 6. Dates
 
-The presentation is on Mon 14 Dec 2026. One card does 3.6B tokens a day, so 20B tokens is 132
-card-hours: 33 hours on four cards, 66 on two, 5.5 days on one that never stops.
+The presentation is on Mon 14 Dec 2026. One H100 does 3.6B tokens a day and eight Intel cards
+about 5.2B, so 20B tokens is about four days on the eight Intel cards the run has had since 4 Dec.
 
 | When | What |
 |---|---|
@@ -429,9 +462,12 @@ card-hours: 33 hours on four cards, 66 on two, 5.5 days on one that never stops.
 | Tue 1 Dec | Data to 35B tokens. Four proxy runs started 15:44 to 16:25 CST and finished that night. |
 | Wed 2 Dec | Learning rate set from those four (5.3). The real run queued as two-day links of 1, 2 and 4 cards at 14:00 CST. |
 | Wed 2 and Thu 3 Dec | Nothing started (2a). |
-| Thu 3 Dec, night | The run requeued with 55-minute links beside the long ones (5.4). |
-| Fri 11 Dec, evening | The newest 5B milestone becomes the demo checkpoint, whatever it is. |
-| Sat 12 and Sun 13 Dec | Merge (route A) or decay branch (route B), fine-tuning, scoring, copy to the Mac. |
+| Thu 3 Dec, night | The run requeued with 55-minute links beside the long ones (5.4). The trainer ported to the Intel cards (2d). |
+| Fri 4 Dec, 00:21 CST | **The run started**, on one Intel card; on eight from 01:06. |
+| about Tue 8 Dec | 20B tokens, if the run keeps eight Intel cards (less with fewer: 2d). |
+| about Thu 10 Dec | 35.0B tokens, the pause step: as far as the built data reaches (5.1). |
+| Sat 12 Dec, night | The newest 5B milestone becomes the demo checkpoint, whatever it is. |
+| Sun 13 Dec | Merge (route A) or decay branch (route B), fine-tuning, scoring, copy to the Mac. |
 | Mon 14 Dec | Presentation. |
 
 Routes A and B work from any 5B milestone with the matching branch config. Route B needs the
@@ -440,10 +476,12 @@ decay-phase shards, which do not exist until the data build is finished: without
 
 ## 7. Still unknown
 
-Whether four cards give four times one card's speed here (no multi-card job has started yet), and
-whether the shared compile cache works across jobs (the first link's log will show it: the time
-from "starting on" to the first logged step). How long a checkpoint write and a benchmark pass
-take for the real model, which decides how short a link can usefully be. The installed PyTorch build (CUDA 13.2) works
+Whether four H100s give four times one card's speed here (no multi-card H100 job has started
+yet; on the Intel cards four give 3.5 times and eight give 5.1 times, section 2d). How long a
+benchmark pass takes for the real model. Whether whole Intel nodes are as easy to get in the
+daytime as at night. Whether the run can keep going past 35B tokens without a stop: the data
+build for 35B to 100B has to finish before the run gets there (about 10 Dec at this speed), and
+it costs core-hours (5.1, 2a). The installed PyTorch build (CUDA 13.2) works
 with the driver on ac045; in case another node's driver is older, a second environment with the
 CUDA 12.6 build sits beside the first, and `slurm/env.sh` on the cluster switches a job to it
 when the default build cannot use the GPU. Whether ACCESS service units expire
@@ -453,3 +491,7 @@ route for large files is the Globus collection "ACCESS TAMU ACES DTN").
 Answered since 29 Nov: the proxy carried 510 GB from Hugging Face without trouble; the Python
 module is `GCCcore/13.3.0 Python/3.12.3`; every source opens with the field `text`; a job's script
 is read from the repository when the job starts, so a `git pull` changes what queued jobs run.
+Answered on 4 Dec: the shared compile cache works across jobs (on the Intel cards a link trains
+15 to 60 seconds after its model is built); a 9.15 GB checkpoint is written without a visible dip
+in the logged speed; a hand-over from one link to another (one card to eight) cost 75 seconds
+from the request to the new link's start, plus that link's own start-up.

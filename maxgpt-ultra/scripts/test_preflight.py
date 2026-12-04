@@ -2,10 +2,12 @@
 import os
 import subprocess
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
-from gpu_preflight import check, pick_backend   # noqa: E402
+from gpu_preflight import build_parser, check, pick_backend, start_watchdog   # noqa: E402
 
 GB = 2**30
 
@@ -106,5 +108,93 @@ for cuda_ok, xpu_ok, want in ((True, True, "cuda"), (True, None, "cuda"), (False
     kind, mod = pick_backend(ft)
     if kind != want or mod is not getattr(ft, want):
         fail(f"backend with cuda={cuda_ok} xpu={xpu_ok}: got {kind}, wanted {want}")
+
+print("[7] a card that does not answer: the check fails after its time limit and names the card")
+
+
+def timed(cards, work, seconds, wait=0.0):
+    """Run check under a watchdog that records instead of leaving; returns (exit codes asked for, lines)."""
+    progress, left, lines = {"card": None}, [], []
+    stop = start_watchdog(seconds, progress, say=lines.append, leave=left.append, backstop=False)
+    check(cards, work, 60.0, say=lines.append, progress=progress)
+    stop()
+    time.sleep(wait)
+    return left, lines
+
+
+left, lines = timed(Cards([(80.0, 81.6), (80.0, 81.6), (80.0, 81.6)]), lambda i: (time.sleep(0.8) if i == 1 else None) or 1.0, 0.3)
+if left != [1] or "[preflight] FAILED: no result after 0.3 s (card 1 did not answer)" not in lines:
+    fail(f"a card that hangs: asked to leave with {left}, said {lines}")
+if not lines[0].startswith("[preflight] card 0 (Card 0): 80.0 of 81.6 GB free"):
+    fail(f"the cards before the one that hangs are still reported: {lines}")
+left, lines = timed(Cards([(80.0, 81.6), (80.0, 81.6)]), lambda i: 1.0, 0.3, wait=0.6)
+if left or any("no result" in l for l in lines) or lines[-1] != "[preflight] 2 card(s) ready":
+    fail(f"a check that ends in time must not be failed afterwards: {left} {lines}")
+left, lines = timed(Cards([(80.0, 81.6)]), lambda i: time.sleep(0.5) or 1.0, 0)
+if left or lines[-1] != "[preflight] 1 card(s) ready":
+    fail(f"a time limit of 0 is no limit: {left} {lines}")
+progress, left, lines = {"card": None}, [], []
+stop = start_watchdog(0.2, progress, say=lines.append, leave=left.append, backstop=False)
+time.sleep(0.5)
+stop()
+if left != [1] or lines != ["[preflight] FAILED: no result after 0.2 s (the cards were still being counted)"]:
+    fail(f"a hang before the first card: {left} {lines}")
+
+print("[8] the same through the command's own path: the process ends with exit code 1, also when the card hangs inside a call that keeps the interpreter's lock")
+driver = r"""
+import ctypes, sys, time
+sys.path.insert(0, sys.argv[1])
+import gpu_preflight
+
+class X:
+    def t(self): return self
+    def __matmul__(self, other): return self
+    def float(self): return self
+    def diagonal(self): return self
+    def sum(self): return self
+    def item(self): return 1.0
+
+class Cuda:
+    def is_available(self): return True
+    def device_count(self): return 2
+    def get_device_name(self, i): return f"Card {i}"
+    def mem_get_info(self, i):
+        if i == 1 and sys.argv[2] == "sleeps":
+            time.sleep(30)
+        if i == 1 and sys.argv[2] == "keeps the lock":
+            ctypes.PyDLL(None).sleep(30)          # a C call that does not release the interpreter's lock
+        return 80 * 2**30, 82 * 2**30
+
+class Torch:
+    cuda = Cuda()
+    randn = staticmethod(lambda *a, **k: X())
+
+sys.modules["torch"] = Torch                      # what the command imports
+sys.exit(gpu_preflight.main(["--min-free-gb", "60"] + sys.argv[3:]))
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "driver.py")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(driver)
+    here = os.path.dirname(os.path.abspath(__file__))
+    r = subprocess.run([sys.executable, path, here, "answers", "--min-free-gb", "90"], capture_output=True, text=True, timeout=25)
+    if r.returncode != 1 or "card 0 (Card 0) FAILED: 80.0 of 82.0 GB free, 90 needed" not in r.stdout:
+        fail(f"driver, more room asked for than the cards have: rc={r.returncode} {r.stdout} {r.stderr}")
+    for mode, limit in (("answers", []), ("sleeps", ["--timeout", "0.5"]), ("keeps the lock", ["--timeout", "0.5"])):
+        t0 = time.time()
+        r = subprocess.run([sys.executable, path, here, mode] + limit, capture_output=True, text=True, timeout=25)
+        took = time.time() - t0
+        if mode == "answers":
+            if r.returncode != 0 or "[preflight] 2 card(s) ready" not in r.stdout or "no result" in r.stdout:
+                fail(f"driver, healthy cards: rc={r.returncode} {r.stdout} {r.stderr}")
+            continue
+        if r.returncode != 1 or took > 10 or "[preflight] card 0 (Card 0): 80.0 of 82.0 GB free" not in r.stdout:
+            fail(f"driver, a card that {mode}: rc={r.returncode} after {took:.1f} s: {r.stdout} {r.stderr}")
+        if mode == "sleeps" and "[preflight] FAILED: no result after 0.5 s (card 1 did not answer)" not in r.stdout:
+            fail(f"driver, a card that sleeps: the line that names the card is missing: {r.stdout} {r.stderr}")
+        if mode == "keeps the lock" and "Timeout" not in r.stderr:
+            fail(f"driver, a card that keeps the lock: expected the last resort's own report on stderr: {r.stderr}")
+if build_parser().parse_args([]).timeout != 120.0:
+    fail("without --timeout the check must still have a limit: two minutes")
 
 print("ALL CHECKS PASSED")

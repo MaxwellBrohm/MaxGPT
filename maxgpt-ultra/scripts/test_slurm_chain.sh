@@ -338,7 +338,7 @@ QR="$PWD/slurm/aces/queue_run.sh"
 cat > "$T/bin/sbatch" <<'SB'
 #!/bin/bash
 echo "${MAXGPT_GPUS:-unset}|${MAXGPT_PAUSE_AT_STEP:-unset}| $* " >> "$SB_LOG"
-echo "job=${SLURM_JOB_ID:-unset} mem=${SLURM_MEM_PER_NODE:-unset} sb=${SBATCH_TIMELIMIT:-unset} tmp=${TMPDIR:-unset} cuda=${CUDA_VISIBLE_DEVICES:-unset} card=${MAXGPT_CARD_TAG:-unset}/${MAXGPT_GPU_WEIGHT:-unset}/${MAXGPT_CONFIG:-unset} begin=${MAXGPT_BEGIN:-unset} ifnone=${MAXGPT_IF_NONE:-unset} time=${MAXGPT_TIME:-unset} run=${MAXGPT_RUN:-unset} pause=${MAXGPT_PAUSE_AT_STEP:-unset} requeue=[${MAXGPT_REQUEUE-unset}]" >> "$SB_LOG.env"
+echo "excl=${MAXGPT_EXCLUDE:-unset} job=${SLURM_JOB_ID:-unset} mem=${SLURM_MEM_PER_NODE:-unset} sb=${SBATCH_TIMELIMIT:-unset} tmp=${TMPDIR:-unset} cuda=${CUDA_VISIBLE_DEVICES:-unset} card=${MAXGPT_CARD_TAG:-unset}/${MAXGPT_GPU_WEIGHT:-unset}/${MAXGPT_CONFIG:-unset} begin=${MAXGPT_BEGIN:-unset} ifnone=${MAXGPT_IF_NONE:-unset} time=${MAXGPT_TIME:-unset} run=${MAXGPT_RUN:-unset} pause=${MAXGPT_PAUSE_AT_STEP:-unset} requeue=[${MAXGPT_REQUEUE-unset}]" >> "$SB_LOG.env"
 echo "9001;aces"
 SB
 chmod +x "$T/bin/sbatch"
@@ -482,7 +482,7 @@ echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing a
 [ "$(cat "$T/sc.log" 2>/dev/null)" = "update JobId=777 StartTime=now+6hours" ] || fail "queue_run if-none: the waiting link's start should be moved: '$(cat "$T/sc.log" 2>&1)'"
 sbhas "2|unset| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 --signal=B:USR1@900 --begin=now+6hours slurm/aces/pretrain.sbatch "
 echo "$out" | grep -q "queued a 2-GPU link: job 9001 (maxgpt-ultra-g2, limit 2-00:00:00, 4 cores, not before now+6hours)" || fail "queue_run begin: $out"
-[ "$(cat "$T/sb.log.env")" = "job=unset mem=unset sb=unset tmp=unset cuda=unset card=unset/unset/unset begin=unset ifnone=unset time=unset run=runs/x pause=unset requeue=[bash slurm/aces/queue_run.sh --no-pause -A acct9]" ] || fail "queue_run: the new job must not inherit the calling job's own facts, and must keep the run's settings: $(cat "$T/sb.log.env")"
+[ "$(cat "$T/sb.log.env")" = "excl=unset job=unset mem=unset sb=unset tmp=unset cuda=unset card=unset/unset/unset begin=unset ifnone=unset time=unset run=runs/x pause=unset requeue=[bash slurm/aces/queue_run.sh --no-pause -A acct9]" ] || fail "queue_run: the new job must not inherit the calling job's own facts, and must keep the run's settings: $(cat "$T/sb.log.env")"
 rm -f "$T/sb.log" "$T/sb.log.env" "$T/sc.log"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_IF_NONE=1 bash "$QR" --no-pause -A acct9 1)"
 [ ! -e "$T/sc.log" ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing another$" || fail "queue_run if-none without a begin time must change nothing: $out '$(cat "$T/sc.log" 2>&1)'"
@@ -977,13 +977,41 @@ printf 'n1 gpu:pvc:8(S:0)\nn2 gpu:pvc:4\nn3 gpu:pvc:4(S:0-1)\nn4 gpu:pvc:2\nn5 (
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 8 4@0:55:00 1)"; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 3 ] || fail "pvc: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
 sbhas "8|19072| --parsable -A acct9 -J maxgpt-ultra-p8 -p pvc --gres=gpu:pvc:8 --cpus-per-task=16 --mem=224G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n2,n3,n4,n5,n6,n7 slurm/aces/pretrain.sbatch "
-sbhas "4|19072| --parsable -A acct9 -J maxgpt-ultra-p4-55m -p pvc --gres=gpu:pvc:4 --cpus-per-task=8 --mem=128G -t 0:55:00 --signal=B:USR1@330 --exclude=n1,n4,n5,n6,n7 slurm/aces/pretrain.sbatch "
-sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-p1 -p pvc --gres=gpu:pvc:1 --cpus-per-task=2 --mem=56G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
-[ "$(grep -c "card=p/31/configs/ultra_pvc.yaml begin=unset ifnone=unset time=[^ ]* run=unset pause=19072 requeue=\[bash slurm/aces/queue_run.sh --pvc -A acct9\]$" "$T/sb.log.env")" = 3 ] || fail "pvc: each link must be told its config, the worth of a card, its letter, and how to queue its like: $(cat "$T/sb.log.env")"
+sbhas "4|19072| --parsable -A acct9 -J maxgpt-ultra-p4-55m -p pvc --gres=gpu:pvc:4 --cpus-per-task=4 --mem=128G -t 0:55:00 --signal=B:USR1@330 --exclude=n1,n4,n5,n6,n7 slurm/aces/pretrain.sbatch "
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-p1 -p pvc --gres=gpu:pvc:1 --cpus-per-task=1 --mem=56G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+[ "$(grep -c "card=p/[0-9]*/configs/ultra_pvc.yaml begin=unset ifnone=unset time=[^ ]* run=unset pause=19072 requeue=\[bash slurm/aces/queue_run.sh --pvc -A acct9\]$" "$T/sb.log.env")" = 3 ] || fail "pvc: each link must be told its config, the worth of a card, its letter, and how to queue its like: $(cat "$T/sb.log.env")"
+# what one card is worth depends on how many share a step (the more cards, the bigger the part of a step they spend exchanging gradients)
+[ "$(sed -n 's/.*card=p\/\([0-9]*\)\/.*/\1/p' "$T/sb.log.env" | tr '\n' ' ')" = "20 27 31 " ] || fail "pvc: 8, 4 and 1 cards are worth 20, 27 and 31 each: $(cat "$T/sb.log.env")"
 rm -f "$T/sb.log" "$T/sb.log.env"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_WEIGHT=28 MAXGPT_PVC_CONFIG=configs/other.yaml MAXGPT_MEM_G_PER_GPU=10 bash "$QR" --no-pause --pvc -A acct9 2)"
-sbhas "2|unset| --parsable -A acct9 -J maxgpt-ultra-p2 -p pvc --gres=gpu:pvc:2 --cpus-per-task=4 --mem=52G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n2,n3,n5,n6,n7 slurm/aces/pretrain.sbatch "
+sbhas "2|unset| --parsable -A acct9 -J maxgpt-ultra-p2 -p pvc --gres=gpu:pvc:2 --cpus-per-task=2 --mem=52G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n2,n3,n5,n6,n7 slurm/aces/pretrain.sbatch "
 grep -q "card=p/28/configs/other.yaml .* requeue=\[bash slurm/aces/queue_run.sh --no-pause --pvc -A acct9\]$" "$T/sb.log.env" || fail "pvc settings: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env"                                    # two cards are worth 28 each by themselves, and a worth given by hand holds for every size
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" bash "$QR" --no-pause --pvc -A acct9 2)"
+grep -q "card=p/28/configs/ultra_pvc.yaml " "$T/sb.log.env" || fail "pvc: two cards are worth 28 each: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_WEIGHT=33 bash "$QR" --no-pause --pvc -A acct9 8 4 2 1)"
+[ "$(grep -c "card=p/33/" "$T/sb.log.env")" = 4 ] || fail "pvc: MAXGPT_PVC_WEIGHT is the worth of a card whatever the size: $(cat "$T/sb.log.env")"
+# cores: one per card up to four cards, two each for eight; the H100 setting says nothing about them, their own setting does
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_CORES_PER_GPU=1 bash "$QR" --no-pause --pvc -A acct9 8 4 2 1)"
+[ "$(sed -n 's/.*--cpus-per-task=\([0-9]*\) .*/\1/p' "$T/sb.log" | tr '\n' ' ')" = "16 4 2 1 " ] || fail "pvc cores: $(cat "$T/sb.log")"
+echo "$out" | grep -q "queued a 8-GPU link: job [0-9]* (maxgpt-ultra-p8, limit 2-00:00:00, 16 cores)" || fail "pvc cores: the line that reports a link must give its real cores: $out"
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_CORES_PER_GPU=3 bash "$QR" --no-pause --pvc -A acct9 8 1)"
+[ "$(sed -n 's/.*--cpus-per-task=\([0-9]*\) .*/\1/p' "$T/sb.log" | tr '\n' ' ')" = "24 3 " ] || fail "pvc cores, set by hand: $(cat "$T/sb.log")"
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_CORES_PER_GPU=3 MAXGPT_PVC_WEIGHT=33 bash "$QR" --no-pause -A acct9 4)"
+sbhas "--gres=gpu:h100:4 --cpus-per-task=8 --mem=160G "
+grep -q "card=unset/unset/unset " "$T/sb.log.env" || fail "pvc: the Intel settings must not reach an H100 link: $(cat "$T/sb.log.env")"
+for bad in "MAXGPT_PVC_CORES_PER_GPU=two" "MAXGPT_PVC_CORES_PER_GPU=0" "MAXGPT_PVC_WEIGHT=0.3" "MAXGPT_PVC_WEIGHT=-5" "MAXGPT_CORES_PER_GPU=x" "MAXGPT_MEM_G_PER_GPU=24G"; do
+    rm -f "$T/sb.log" "$T/sb.log.env"
+    out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" env "$bad" bash "$QR" --no-pause --pvc -A acct9 1 2>&1)"; rc=$?
+    [ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] && [ "$(echo "$out" | grep -c .)" = 1 ] && echo "$out" | grep -q "^${bad%%=*} must be a whole number above 0" || fail "pvc: '$bad' must be refused with one line before anything is submitted: rc=$rc $out"
+done
+rm -f "$T/sb.log" "$T/sb.log.env"                                    # the Intel settings are not looked at for H100 links, so a bad one does not stop them
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_CORES_PER_GPU=two bash "$QR" --no-pause -A acct9 1)"; rc=$?
+[ $rc -eq 0 ] && [ -e "$T/sb.log" ] || fail "pvc: rc=$rc $out"
 # an H100 link asked for from inside an Intel-card link's environment is told nothing of that
 rm -f "$T/sb.log" "$T/sb.log.env"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_CARD_TAG=p MAXGPT_GPU_WEIGHT=31 MAXGPT_CONFIG=configs/ultra_pvc.yaml bash "$QR" -A acct9 1)"
@@ -1018,6 +1046,26 @@ out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_ST
 [ $rc -eq 1 ] && [ ! -e "$T/sb.log" ] || fail "pvc: without a node list a link of several cards must not be queued: rc=$rc $out"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 1)"; rc=$?
 [ $rc -eq 0 ] && grep -q -- "-J maxgpt-ultra-p1 -p pvc --gres=gpu:pvc:1 " "$T/sb.log" && ! grep -q -- "--exclude" "$T/sb.log" || fail "pvc: a one-card link needs no node list: rc=$rc $out"
+# nodes named in MAXGPT_EXCLUDE are kept off every link, beside the ones a link of several Intel cards avoids anyway, and the successors are told
+rm -f "$T/sb.log" "$T/sb.log.env"; printf 'n1 gpu:pvc:8(S:0)\nn2 gpu:pvc:4\nn3 gpu:pvc:4(S:0-1)\nn4 gpu:pvc:2\n' > "$T/sq5/sinfo"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_EXCLUDE=n3,nx bash "$QR" --pvc -A acct9 4 1)"; rc=$?
+[ $rc -eq 0 ] || fail "exclude: rc=$rc $out"
+sbhas "-J maxgpt-ultra-p4 -p pvc --gres=gpu:pvc:4 --cpus-per-task=4 --mem=128G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n4,n3,nx slurm/aces/pretrain.sbatch "
+sbhas "-J maxgpt-ultra-p1 -p pvc --gres=gpu:pvc:1 --cpus-per-task=1 --mem=56G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n3,nx slurm/aces/pretrain.sbatch "
+[ "$(grep -c "^excl=n3,nx job=" "$T/sb.log.env")" = 2 ] || fail "exclude: a link must hand the list on to its successors: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_EXCLUDE=ac-9.x_1 MAXGPT_BEGIN=now+1hour bash "$QR" -A acct9 2)"
+sbhas "-J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 --signal=B:USR1@900 --exclude=ac-9.x_1 --begin=now+1hour slurm/aces/pretrain.sbatch "
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 4)"
+sbhas "--signal=B:USR1@900 --exclude=n1,n4 slurm/aces/pretrain.sbatch "
+grep -q "^excl=unset job=" "$T/sb.log.env" || fail "exclude: nothing to hand on when no node is named: $(cat "$T/sb.log.env")"
+for bad in "n1;touch $T/oops" "n1 n2" 'n1,$HOME' "n1,,n2" ",n1" "n1," "n1'" 'n1"n2'; do
+    rm -f "$T/sb.log" "$T/sb.log.env"
+    out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_EXCLUDE="$bad" bash "$QR" --pvc -A acct9 1 2>&1)"; rc=$?
+    [ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] && [ ! -e "$T/oops" ] && [ "$(echo "$out" | grep -c .)" = 1 ] || fail "exclude: '$bad' must be refused with one line before anything is submitted: rc=$rc $out"
+done
+rm -f "$T/sq5/sinfo"
 
 echo "[33] the ACES settings file: each kind of card gets its own PyTorch, compile cache, check and config, whatever the submitting shell had exported"
 E="$PWD/slurm/aces/env.example.sh"

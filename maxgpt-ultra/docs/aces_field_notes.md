@@ -1,4 +1,4 @@
-# TAMU ACES field notes (H100s)
+# TAMU ACES field notes (H100s and Intel GPUs)
 
 Everything learned while putting MaxGPT-Ultra on TAMU ACES, from 30 Nov 2026 on, written so the
 next project on this cluster (MaxGPT-Planck, or anything else) does not have to find it out again.
@@ -19,6 +19,8 @@ Keep this file current: add a dated line whenever something new is measured or b
    model for a few steps and logs tokens per second and peak memory (section 7 shows how).
 7. Read section 5 before choosing job sizes and time limits. On this cluster the queue, not the
    hardware, sets the schedule, and a job of an hour starts on days when a job of a day does not.
+   Then read section 11: the cluster's Intel GPUs are a third as fast as an H100 each, and a
+   one-card job on them starts within a minute.
 8. Give every job its own stop conditions (section 8). Nothing that watches from a laptop counts.
 
 ## 1. Access
@@ -95,6 +97,8 @@ Keep this file current: add a dated line whenever something new is measured or b
 
 - That is about 17 credits per H100 hour, against about 133 on Purdue Anvil AI or NCSA DeltaAI
   (ACCESS exchange calculator, 30 Nov). The price of the cheap hour is the queue.
+- An Intel GPU Max 1100 (the `pvc` partition, section 11) costs 30.56 SU per hour plus the same
+  cores-or-memory term (measured: one card, one core, 48 GB for 1,284 s was charged 14.27 SU).
 - `myproject -m` shows the balance. Charges post when a job ends; waiting jobs are not charged.
 
 ## 5. The queue
@@ -293,7 +297,9 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | 176M parameters (768 wide, 22 layers) | 16 | 152,000 (133,000 to 159,000 between cards and nodes) | not measured |
 
 - GPU utilization 100% in both core settings, so the card is the limit, not the data path.
-- Four cards with DDP: **not measured yet** (the four-card job had not started by 2 Dec).
+- Four H100s with DDP: **not measured yet** (no four-card H100 job had started by 4 Dec).
+- The Intel cards, one to eight with DDP, are in section 11: 12,900 tokens per second on one,
+  66,000 on eight.
 - A benchmark pass of about 5,000 multiple-choice items on the 176M model: 35 to 75 seconds.
 - Tokenizing with 96 cores: 2.6 to 3.4 million tokens per second, about 30,000 per core.
 - The speed test that produced the first table is a 55-minute one-card job that runs the trainer
@@ -315,6 +321,10 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | One source of a ten-source mix turned out to be in crawl-date order. | none | Sample each source at its start and far into it before building. |
 | For two days every job we had queued asked for 8 to 48 hours, and none started, while 143 jobs of an hour or less from accounts at or below our priority did. The records that show this were there on the first day. | two days of training | When nothing starts, look at what did start. Queue the shortest job that can make progress next to the long ones. |
 | The 96-core data build (1,223 core-hours) put the account 250 core-hours over a cliff in the fair-share order that nobody had looked for. It kept 7 of its 96 cores busy. | a week or more at a quarter of the fair share | Before any CPU job, list the accounts by use and find where the next big one sits (section 5). Size a job from a short trial (`sacct -o TotalCPU,CPUTimeRAW`), not from what the node has. |
+| For three days the plan was "wait for an H100". The same cluster had a hundred idle GPUs of another make, listed by `sinfo` the whole time. | three days of training | When the wanted hardware does not come, list everything the cluster has (`sinfo -o "%P %G %D %t"`) and measure the model on it for ten minutes. |
+| A speed test of several cards had an evaluation inside its timing window, and its job script piped the trainer through `grep`, which held the output back. | an hour of wrong numbers | A speed test logs a row per step, evaluates outside the rows that count, and is read from the metrics file. |
+| Eight Intel cards were first tried with eight cores and ran at half speed; with a single test it would have read as "eight cards do not scale". | none (caught) | Vary one thing at a time: cores first, then library settings, then the model's own knobs. |
+| On one node the first card hung on every operation. The trainer sat in its first exchange between cards at 100% CPU and logged nothing; the check that runs before a take-over had no time limit and would have hung as well. | 40 minutes of a four-card test | Every check of a device has a time limit of its own (`scripts/gpu_preflight.py --timeout`), and names the device it was waiting for. |
 
 ## 9. What can be copied from this repository
 
@@ -324,7 +334,10 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | `slurm/aces/env.example.sh` | modules, proxy, environment, caches on scratch, the shared compile cache |
 | `slurm/pretrain_chain.sbatch` | a resumable training job: clean stop before the time limit, one trainer per run folder (lock), the run goes to the job that can train it for longer (GPUs times time left, so a two-day job takes over from a one-hour job and a four-card job from a one-card job), a check and a trial run before any take-over, a watchdog, a `HOLD` file, and links that queue their own successors |
 | `slurm/aces/queue_run.sh` | queue links of several sizes and lengths (`1@0:55:00 1 2 4`) with 2 cores per card, each kind under its own job name; refuses to queue a run with no stopping point |
-| `scripts/gpu_preflight.py` | one line per card: free memory and a small computation, exit 1 at the first card that fails |
+| `scripts/gpu_preflight.py` | one line per card (NVIDIA or Intel): free memory and a small computation, exit 1 at the first card that fails or after two minutes without an answer |
+| `scripts/ddp_probe.py` | does multi-card training work on this machine: collectives of several sizes and a small DDP backward, in under a minute |
+| `scripts/device_probe.py` | tokens per second and peak memory of the real model on one card of any kind, without data or optimizer |
+| `configs/ultra_pvc.yaml`, `slurm/aces/queue_run.sh --pvc` | the same run on the Intel cards: half the micro-batch, twice the accumulation, links kept on whole nodes |
 | `slurm/proxy_ab.sbatch` | an array of short one-card experiments with the same watchdog and a time limit on scoring |
 | `slurm/data_build.sbatch` | a resumable CPU build that two copies can never run at once |
 | `scripts/test_slurm_chain.sh`, `scripts/test_slurm_proxy.sh` | how to test job scripts without a cluster: stand-ins for the trainer, `squeue`, `sbatch` and `scontrol` |
@@ -341,3 +354,117 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
   numbers in section 7 by parameter count.
 - The speeds above came with 16 x 2,048-token micro-batches; a small model can fill far more of
   the 80 GB.
+- For small models the Intel cards (section 11) are the obvious first choice: 48 GB, a third of
+  an H100 each, and a one-card job starts within a minute instead of within hours. Use one card
+  per experiment; nothing in section 11 about several cards applies then.
+
+## 11. The Intel GPU nodes (the `pvc` partition)
+
+Found on 3 Dec 2026, after three days without an H100, and in use for the real run from 4 Dec.
+Everything here was measured on those two days unless it says otherwise.
+
+**What there is.** About a hundred Intel Data Center GPU Max 1100 cards (48 GB each) on nodes
+with 2, 4, 6 or 8 of them; every node has 96 real cores (two sockets of 48, no hyperthreading)
+and 515 GB. Ask with `-p pvc --gres=gpu:pvc:N`. One user may hold 20 of these cards at a time
+(a job over that waits with the reason `QOSMaxGRESPerUser`), tests included.
+
+| Cards per node | Nodes on 4 Dec |
+|---|---|
+| 8 | ac024, ac028, ac032, ac068 |
+| 6 | ac079 |
+| 4 | ac012, ac013, ac025, ac034, ac039, ac078, ac081, ac085, ac089, ac099, ac101, ac102 (ac010 drained, ac011 reserved) |
+| 2 | ac082, ac083, ac086, ac087, ac094, ac095, ac097, ac100 (ac103 reserved) |
+
+**Software.** A second virtual environment with PyTorch's build for Intel GPUs, made after the
+same `module load`: `pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu`.
+It brings Intel's runtime (SYCL, oneCCL 2022.1, Intel MPI) as wheels, so there is no module to
+load. The device is `"xpu"`, `torch.xpu` mirrors `torch.cuda` for the calls a trainer needs, bf16
+autocast and `torch.compile` work (mode `default`: 13,300 tokens per second against 7,200
+without), and the card computes in float64. A job gets `ZE_AFFINITY_MASK` and
+`SLURM_GPUS_ON_NODE`, and no `CUDA_VISIBLE_DEVICES`. `slurm/aces/env.example.sh` picks the
+environment, the compile cache and the pre-flight check by the job's partition.
+
+**Speed of the 1.09B model** (micro-batch 4 x 2,048 tokens, 26 GB of the 48; micro-batch 8 runs
+out of memory), through the real trainer, tokens per second:
+
+| Cards | Cores | Tokens per second | Of one card each | Against one H100 (42,000) |
+|---|---|---|---|---|
+| 1 | 1, 2 or 4 | 12,900 | 100% | 0.31 |
+| 2 | 2 or 4 | 23,350 | 90% | 0.56 |
+| 4 | 4 or 16 | 45,200 | 88% | 1.08 |
+| 8 | 16 or 32 | 65,000 to 67,000 | 64% | 1.6 |
+| 8 | 8 | 36,000 | 35% | 0.86 |
+
+- One core per card is enough up to four cards. Eight processes need sixteen cores: each has a
+  thread that feeds its card and a oneCCL worker thread, and with one core per process the two
+  take turns.
+- Forward and backward alone (no optimizer, no data) is 13,300 on one card, so the trainer's own
+  work costs 3%.
+- Per step of 1,048,576 tokens the cards compute for 79 seconds divided by their number, and a
+  job of several cards adds 3.5 to 5.5 seconds for the exchange of gradients and the optimizer.
+  That fixed part is why eight cards give 64% each.
+- What did not change the speed: `CCL_YIELD`, `CCL_SPIN_COUNT`, `CCL_WORKER_OFFLOAD`, more cores
+  than the table says, and DDP's bucket size from 25 to 1,000 MB (one 5 GB bucket for the whole
+  gradient: 5% faster on eight cards, not adopted yet).
+- An evaluation (655,360 tokens in fp32 on the first card) takes about a minute and a half.
+- A checkpoint of this model is 9.15 GB and is written and read back on one, two, four and eight
+  cards; a run started on four cards and a run started on eight log the same loss to five digits.
+
+**Cost.** 30.56 SU per card-hour plus `max(cores, memory / 5.08 GB)`. A billion tokens costs
+about 900 SU on one card with 56 GB and about 780 on eight with 224 GB, against 930 on an H100:
+the same price per token, without the wait.
+
+**The queue** (the night of 3 to 4 Dec, from `sacct`). Six one-card jobs started within 25
+seconds each, eight two-card jobs within a minute. A job of several cards has to hold a whole
+node (next paragraph): eleven four-card jobs started within 30 seconds, three more submitted
+together after midnight waited 24 to 38 minutes, and three eight-card jobs waited 1, 7 and 53
+minutes. Other people's one-card jobs are spread over the nodes (one user ran 20 of them at a
+time), and CPU jobs fill the cores of some. Daytime is not measured yet.
+
+**What it took to train on several cards** (`train/dist.py`, `cfg.py`, `slurm/aces/queue_run.sh`):
+
+1. The backend is `xccl` (`init_process_group(backend="xccl")`), one process per card, each
+   calling `torch.xpu.set_device(local_rank)`.
+2. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` must not be in the environment. With it
+   the first collective of a process that holds a large model segfaults ("invalid permissions for
+   mapped object"). Small test programs do not show it. This took the longest to find.
+3. oneCCL starts one worker thread per process and pins it to a core of its own choosing, which
+   a job confined to a few cores does not own: `pthread_create returns 22`. Set
+   `CCL_WORKER_COUNT=1` and `CCL_WORKER_AFFINITY` to a list with one of the job's cores per
+   process (a single number is refused: "expected at least 2 values").
+4. A job must hold **every** Intel card of its node. oneCCL opens all of the node's cards when
+   it starts and stops when one belongs to another job (`ze_fd_manager ... open failed`). None
+   of `CCL_ZE_IPC_EXCHANGE=sockets|pidfd|none`, `CCL_ZE_ENABLE=0`, `CCL_TOPO_FDINFO=0` or
+   `CCL_ATL_HMEM=0` changes that. So a job of N cards is kept on nodes that have exactly N
+   (`--exclude` all the others; `queue_run.sh --pvc` builds the list from `sinfo`). A one-card
+   job has no such limit.
+5. DDP is started with `init_sync=False` and the trainer compares a fingerprint of the weights
+   across the processes itself. This was added while hunting item 2 and has not been tried
+   without since.
+6. Sixteen cores for eight cards (the table above).
+
+**A card can hang.** On 4 Dec the first card of ac089 answered nothing: a 2,048 x 2,048 matrix
+product on it never returned, for any process, while the node's other three cards took 0.4
+seconds. A trainer on that node sat in its first collective at 100% CPU and wrote no line.
+What showed it: `py-spy dump --native --pid <pid>` (a `pip install --target` of py-spy takes a
+minute and works on the compute nodes) ended in `urEventWait`, and
+`ZE_AFFINITY_MASK=<card> python scripts/gpu_preflight.py` run once per card found the one.
+`gpu_preflight.py` now fails after two minutes without an answer and names the card, and
+`MAXGPT_EXCLUDE=<node>` keeps the links of a run off a node.
+
+**Looking at the cards without any vendor tool.** `xpumcli` is installed, but two files are
+enough: `/sys/class/drm/card<N>/gt_act_freq_mhz` is 0 while a card idles, and
+`/sys/class/drm/card<N>/device/hwmon/hwmon*/energy1_input` counts microjoules, so two readings
+give the average power: 275 to 300 W for a card that trains, 30 to 55 W idle. Power below that
+of the other cards in the same job means the card is being kept waiting.
+
+**Small things.**
+- `srun --jobid=<id> --overlap -n1 --input=none <command>` runs a command inside a job that is
+  already running (to look at its processes or its cards). Without `--input=none`, `srun`
+  swallows the rest of a script that is being piped into the shell.
+- `nproc` answers 1 inside these jobs because `OMP_NUM_THREADS=1` is set. `taskset -cp $$` or
+  `os.sched_getaffinity(0)` gives the job's real cores.
+- A thread pinned by `CCL_WORKER_AFFINITY` shows in `top -H` under the process's name with a
+  single core as its affinity. That is how the oneCCL worker was told apart from the rest.
+- The compile cache is kept apart from the H100 one (`maxgpt-inductor-cache-xpu`). With a warm
+  cache a job is training 15 to 60 seconds after its model is built.

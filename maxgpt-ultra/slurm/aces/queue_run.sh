@@ -10,16 +10,27 @@
 #
 #     MAXGPT_PAUSE_AT_STEP=19072 bash slurm/aces/queue_run.sh --pvc -A <account> 8 4
 #
-# --pvc asks for Intel Data Center GPU Max cards (the pvc partition) instead of H100s. They are
-# about a third as fast each (12,900 tokens per second through the trainer against 42,000,
-# measured 3 Dec 2026) and there are about a hundred of them. Such a link trains the same run
-# from configs/ultra_pvc.yaml, counts each card as 31 hundredths of an H100 when the links decide
-# who trains, and is named maxgpt-ultra-p<GPUs>. A link of several Intel cards has to hold every
-# Intel card of its node (their multi-card library, oneCCL, opens all of a node's cards and stops
-# when one belongs to another job), so it is kept off every node that does not have exactly that
-# many: 8 cards on an 8-card node, 4 on a 4-card node. A one-card link started within a minute
-# every time that night; a link that needs a whole node waited up to an hour and a half, because
-# other people's one-card jobs were spread over the nodes.
+# --pvc asks for Intel Data Center GPU Max cards (the pvc partition) instead of H100s. There are
+# about a hundred of them and one is about a third as fast as an H100. Such a link trains the same
+# run from configs/ultra_pvc.yaml and is named maxgpt-ultra-p<GPUs>. Measured on 3 and 4 Dec 2026,
+# in tokens per second through the trainer (an H100 does 42,000):
+#
+#     cards   cores   tokens/s   worth of one card (hundredths of an H100)
+#       1       1      12,900        31
+#       2       2      23,350        28
+#       4       4      45,200        27
+#       8      16      66,000        20      (36,000 on 8 cores)
+#
+# The worth is what the links count with when they decide who trains (MAXGPT_GPU_WEIGHT in
+# slurm/pretrain_chain.sbatch); MAXGPT_PVC_WEIGHT overrides it for every size. A link of eight
+# cards gets two cores per card: next to the thread that feeds the card runs oneCCL's worker
+# thread, and eight processes on eight cores ran at half speed (four on four did not).
+# MAXGPT_PVC_CORES_PER_GPU overrides that; MAXGPT_CORES_PER_GPU is for H100 links only.
+# A link of several Intel cards has to hold every Intel card of its node (oneCCL opens all of a
+# node's cards and stops when one belongs to another job), so it is kept off every node that does
+# not have exactly that many: 8 cards on an 8-card node, 4 on a 4-card node. That night six
+# one-card jobs started within 25 seconds each, eleven four-card jobs within 30 seconds and three
+# more after 24 to 38 minutes, and three eight-card jobs after 1, 7 and 53 minutes.
 #
 # Where the run stops has to be said, one way or the other: a run costs units for as long as it is
 # allowed to go on. A link queued here also queues its own successors (it is handed this command
@@ -41,8 +52,14 @@
 # maxgpt-ultra-g<GPUs>-<minutes>m for any other limit. Run this again for more links.
 #
 # Cores: a job's place in the queue falls with the CPU-hours its account has used (GPUs do not
-# count), so each GPU gets only the cores it needs. MAXGPT_CORES_PER_GPU and MAXGPT_MEM_G_PER_GPU
-# override the defaults below; MAXGPT_TIME is the limit of a link asked for without one.
+# count), so each GPU gets only the cores it needs. MAXGPT_CORES_PER_GPU (H100 links) and
+# MAXGPT_MEM_G_PER_GPU override the defaults below; MAXGPT_TIME is the limit of a link asked for
+# without one.
+#
+# MAXGPT_EXCLUDE names nodes that no link may run on, as a list with commas the way sbatch takes it
+# (on 4 Dec 2026 the first card of one node hung on every operation; slurm/pretrain_chain.sbatch
+# checks a job's cards before it takes a run over, but a job that never lands there loses nothing).
+# The links hand the list on to their successors.
 #
 # The links call this script themselves when MAXGPT_REQUEUE names it (slurm/pretrain_chain.sbatch):
 #   MAXGPT_BEGIN=now+6hours   the new link may not start before then (a later look at a run in better hands)
@@ -79,11 +96,15 @@ CORES="${MAXGPT_CORES_PER_GPU:-2}"
 MEM="${MAXGPT_MEM_G_PER_GPU:-32}"
 # The kind of card: the letter in the job name, the partition and resource asked for, and what
 # the link is told about itself (its config, the worth of one card, the letter for its markers).
-LETTER=g; GRES="gpu:h100"; PART=(); CARD=()
+LETTER=g; GRES="gpu:h100"; PART=()
 if [ -n "$PVC" ]; then
     LETTER=p; GRES="gpu:pvc"; PART=(-p pvc); MEM="${MAXGPT_MEM_G_PER_GPU:-24}"
-    CARD=(MAXGPT_CONFIG="${MAXGPT_PVC_CONFIG:-configs/ultra_pvc.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-31}" MAXGPT_CARD_TAG=p)
 fi
+# Intel cards, by how many share a step (the table at the top of this file): the worth of one card
+# in hundredths of an H100, and the cores each process needs.
+pvc_weight() { case "$1" in 1) echo 31;; 2) echo 28;; 4) echo 27;; *) echo 20;; esac; }
+pvc_cores() { case "$1" in 8) echo 2;; *) echo 1;; esac; }
+is_count() { case "${1:-}" in ''|*[!0-9]*|0) return 1;; esac; return 0; }
 TWO_DAYS="2-00:00:00"; TWO_DAYS_S=172800
 
 # to_seconds LIMIT: a time limit as sbatch takes it (M, M:S, H:M:S, D-H, D-H:M, D-H:M:S) in seconds
@@ -114,6 +135,15 @@ for spec in "$@"; do
     secs="$(to_seconds "$t")" && [ "$secs" -ge 600 ] && [ "$secs" -le "$TWO_DAYS_S" ] || {
         echo "the time limit must be between 10 minutes and two days, written as sbatch takes it (55, 0:55:00, 1-12:00:00): $spec"; exit 2; }
 done
+EXCLUDE="${MAXGPT_EXCLUDE:-}"
+case "$EXCLUDE" in *[!A-Za-z0-9,_.-]*|,*|*,|*,,*) echo "MAXGPT_EXCLUDE must be node names with commas between them (ac089,ac090), not '$EXCLUDE'"; exit 2;; esac
+is_count "$CORES" || { echo "MAXGPT_CORES_PER_GPU must be a whole number above 0, not '$CORES'"; exit 2; }
+is_count "$MEM" || { echo "MAXGPT_MEM_G_PER_GPU must be a whole number above 0, not '$MEM'"; exit 2; }
+if [ -n "$PVC" ]; then
+    for v in MAXGPT_PVC_CORES_PER_GPU MAXGPT_PVC_WEIGHT; do
+        [ -z "${!v:-}" ] || is_count "${!v}" || { echo "$v must be a whole number above 0, not '${!v}'"; exit 2; }
+    done
+fi
 if [ -z "$NOPAUSE" ] && [ -z "${MAXGPT_PAUSE_AT_STEP:-}" ]; then
     echo "say where the run stops: put MAXGPT_PAUSE_AT_STEP=<step> in front (19072 is 20B tokens), or pass --no-pause to let it run to its end"
     exit 2
@@ -141,8 +171,14 @@ for spec in "$@"; do
             continue
         fi
     fi
+    cores="$CORES"; card=()
+    if [ -n "$PVC" ]; then
+        cores="${MAXGPT_PVC_CORES_PER_GPU:-$(pvc_cores "$g")}"
+        card=(MAXGPT_CONFIG="${MAXGPT_PVC_CONFIG:-configs/ultra_pvc.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-$(pvc_weight "$g")}" MAXGPT_CARD_TAG=p)
+    fi
     cmd=(sbatch --parsable -A "$ACCOUNT" -J "$name" ${PART[@]+"${PART[@]}"} --gres="$GRES:$g"
-         --cpus-per-task="$((g * CORES))" --mem="$((32 + g * MEM))G" -t "$t" --signal="B:USR1@$lead")
+         --cpus-per-task="$((g * cores))" --mem="$((32 + g * MEM))G" -t "$t" --signal="B:USR1@$lead")
+    off="$EXCLUDE"
     if [ -n "$PVC" ] && [ "$g" -gt 1 ]; then      # only nodes with exactly g Intel cards (see the top of this file)
         nodes="$(sinfo -p pvc -h -N -o "%N %G" 2>/dev/null | sort -u)"
         if ! echo "$nodes" | grep -q "gpu:pvc:$g\([^0-9]\|\$\)"; then
@@ -150,8 +186,9 @@ for spec in "$@"; do
             exit 1
         fi
         other="$(echo "$nodes" | awk -v g="$g" '{n = 0; if (match($2, /gpu:pvc:[0-9]+/)) {s = substr($2, RSTART, RLENGTH); sub(/.*:/, "", s); n = s + 0} if (n != g) print $1}' | paste -sd, -)"
-        [ -n "$other" ] && cmd+=(--exclude="$other")
+        [ -n "$other" ] && off="$other${off:+,$off}"
     fi
+    [ -n "$off" ] && cmd+=(--exclude="$off")
     [ -n "${MAXGPT_BEGIN:-}" ] && cmd+=(--begin="$MAXGPT_BEGIN")
     cmd+=(slurm/aces/pretrain.sbatch)
     if [ -n "$DRY" ]; then
@@ -166,8 +203,8 @@ for spec in "$@"; do
     [ -n "$PVC" ] || [ -z "${MAXGPT_CARD_TAG:-}" ] || drop+=(-u MAXGPT_CONFIG)   # asked for from an Intel-card link: its config is not ours
     for v in $(compgen -e); do case "$v" in SLURM_*|SBATCH_*) drop+=(-u "$v");; esac; done
     [ -n "$NOPAUSE" ] && drop+=(-u MAXGPT_PAUSE_AT_STEP)
-    keep=(MAXGPT_GPUS="$g" MAXGPT_REQUEUE="$AGAIN" ${CARD[@]+"${CARD[@]}"})
+    keep=(MAXGPT_GPUS="$g" MAXGPT_REQUEUE="$AGAIN" ${card[@]+"${card[@]}"})
     [ "$secs" -eq "$TWO_DAYS_S" ] || keep+=(MAXGPT_TIME="$t")      # so that its successors are of its own kind
     id="$(env "${drop[@]}" "${keep[@]}" "${cmd[@]}")" || { echo "sbatch failed for the $g-GPU link"; exit 1; }
-    echo "queued a $g-GPU link: job ${id%%;*} ($name, limit $t, $((g * CORES)) cores${MAXGPT_BEGIN:+, not before $MAXGPT_BEGIN})"
+    echo "queued a $g-GPU link: job ${id%%;*} ($name, limit $t, $((g * cores)) cores${MAXGPT_BEGIN:+, not before $MAXGPT_BEGIN})"
 done
