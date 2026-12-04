@@ -115,12 +115,34 @@ def broadcast_flag(flag: bool) -> bool:
     return bool(int(t.item()))
 
 
-def wrap_ddp(model: torch.nn.Module):
+def bucket_cap_mb(model: torch.nn.Module, setting):
+    """What DistributedDataParallel gets as its bucket size, from the config's `ddp_bucket_mb`.
+    DDP sends the gradient to the other cards in pieces ("buckets", 25 MB each unless told
+    otherwise). Nothing set -> None, PyTorch's own size. A number -> that many MB. "whole" ->
+    big enough for the whole gradient of this model, so it travels as one piece. The result of
+    training does not depend on it: every value is still the sum over the cards. The time does,
+    see docs/aces_field_notes.md section 11."""
+    if setting is None or setting == "":
+        return None
+    if isinstance(setting, str):
+        if setting.strip().lower() != "whole":
+            raise ValueError(f"ddp_bucket_mb must be a number of MB above 0 or the word whole, not {setting!r}")
+        total = sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
+        return float(-(-total // 2 ** 20) + 1)
+    if isinstance(setting, bool) or not isinstance(setting, (int, float)) or not 0 < setting < float("inf"):
+        raise ValueError(f"ddp_bucket_mb must be a number of MB above 0 or the word whole, not {setting!r}")
+    return float(setting)
+
+
+def wrap_ddp(model: torch.nn.Module, bucket_mb=None):
     """DDP-wrap `model` when distributed; returns the module to run forward/backward through.
-    Parameters are shared with `model`, so the optimizer / checkpoints keep using `model`."""
+    Parameters are shared with `model`, so the optimizer / checkpoints keep using `model`.
+    `bucket_mb` is the config's `ddp_bucket_mb` (see bucket_cap_mb)."""
     if not is_distributed():
         return model
     from torch.nn.parallel import DistributedDataParallel as DDP
+    cap = bucket_cap_mb(model, bucket_mb)
+    size = {} if cap is None else {"bucket_cap_mb": cap}
     on_cuda = next(model.parameters()).is_cuda          # decide by where the MODEL lives, not the box
     dev_ids = [torch.cuda.current_device()] if on_cuda else None
     if next(model.parameters()).device.type == "xpu":
@@ -132,11 +154,11 @@ def wrap_ddp(model: torch.nn.Module):
         # loads the same checkpoint, so there is nothing to copy; this proves it.
         verify_same_weights(model)
         return DDP(model, device_ids=None, gradient_as_bucket_view=True, broadcast_buffers=False,
-                   find_unused_parameters=False, init_sync=False)
+                   find_unused_parameters=False, init_sync=False, **size)
     # gradient_as_bucket_view: the all-reduce buckets ARE the .grad tensors (no second copy);
     # broadcast_buffers off: the only buffers are the RoPE tables, identical everywhere already
     return DDP(model, device_ids=dev_ids, gradient_as_bucket_view=True, broadcast_buffers=False,
-               find_unused_parameters=False)
+               find_unused_parameters=False, **size)
 
 
 def weight_fingerprint(model: torch.nn.Module) -> torch.Tensor:

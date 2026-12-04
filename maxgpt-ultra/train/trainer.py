@@ -311,7 +311,7 @@ class Trainer:
                                                    "momentum": tcfg.get("muon_momentum", 0.95)},
                                         embed_wd=self.embed_wd)
         _enable_fast_math()
-        self.net = D.wrap_ddp(self.model)                   # DDP wrapper (or the model itself)
+        self.net = D.wrap_ddp(self.model, bucket_mb=tcfg.get("ddp_bucket_mb"))   # DDP wrapper (or the model itself)
         self._ddp = self.net is not self.model
         self._grads_bound = False    # DDP: True once .grad tensors are views into the all-reduce buckets
         # torch.compile fuses kernels for a large throughput win (CUDA only). It shares params
@@ -338,6 +338,10 @@ class Trainer:
                   f"gpus={self.world} micro_batch={self.micro_batch}/gpu grad_accum={ga_total} total "
                   f"({'shares ' + str(self.rank_shares) if self.rank_shares else str(self.grad_accum) + '/gpu'}) "
                   f"-> {self.tokens_per_step:,} tokens/step", flush=True)
+            if self._ddp and tcfg.get("ddp_bucket_mb") not in (None, ""):
+                # what DDP itself holds, so the log shows the setting reached it
+                print(f"[train] the gradient travels between the cards in pieces of up to "
+                      f"{self.net.bucket_bytes_cap / 2 ** 20:,.0f} MB (ddp_bucket_mb: {tcfg.get('ddp_bucket_mb')})", flush=True)
 
     def _make_fwd(self):
         """Compile self.net with the next available mode; eager if none left."""

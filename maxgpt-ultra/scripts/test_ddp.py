@@ -6,7 +6,8 @@ same config, and compare the final weights. Also checked: the data loaders hand 
 disjoint slice whose union is exactly what one process would have read; fp16 loss scaling
 under DDP matches fp32 DDP bit for bit; the sharded DPO reference precompute matches the
 single-process one; a GUI pause (stop file seen by rank 0 only) stops every rank cleanly; a
-run that stops and continues with a different number of ranks ends with the same weights.
+run that stops and continues with a different number of ranks ends with the same weights; the
+size of the pieces the gradient travels in is the config's and changes no weight.
 
 Run from maxgpt-ultra/:  ../venv/bin/python scripts/test_ddp.py
 """
@@ -64,6 +65,8 @@ def build_model(vocab):
 
 
 ANN = SHARDS + "_anneal"
+LAST = {}            # what the last run_pretrain saw of DDP's buckets (in a worker)
+SMALL_BUCKET_MB = 0.05
 
 
 def make_anneal_shards():
@@ -83,6 +86,13 @@ def run_pretrain(out, precision, stop_file=None, optimizer="adamw", extra=None):
     tr = Trainer(model, PackedShardDataset(SHARDS, SEQ), {**TCFG, "precision": precision, "optimizer": optimizer, **(extra or {})},
                  device="cpu", out_dir=out, seed=0, stop_file=stop_file)
     tr.train(max_steps=STEPS)
+    LAST.clear()
+    if hasattr(tr.net, "bucket_bytes_cap"):         # under DDP: the cap it was given and the pieces it made
+        LAST["cap"] = int(tr.net.bucket_bytes_cap)
+        LAST["grad_bytes"] = sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
+        log = tr.net._get_ddp_logging_data()        # after the first step DDP lays its buckets out again: that is the layout in use
+        sizes = str(log.get("rebuilt_bucket_sizes") or log.get("bucket_sizes", ""))
+        LAST["buckets"] = [int(x) for x in sizes.split(",") if x.strip()]
     return {k: v.detach().clone() for k, v in model.state_dict().items()}, tr.step
 
 
@@ -131,8 +141,13 @@ def worker(mode: str) -> None:
             os.environ["MAXGPT_TEST_SLOW_SECS"] = "0.15"
         if opt == "anneal":                                                 # annealing blend on from step 2, half of each step
             extra = {"anneal": {"shards": ANN, "frac": 0.5, "ramp_tokens": 0, "start": 2}}
-        w, step = run_pretrain(out, prec, optimizer=("adamw" if opt in ("", "shares", "auto", "anneal") else opt), extra=extra)
-        res = {"weights": w, "step": step}
+        if opt == "bucketwhole":                                            # the whole gradient as one piece
+            extra = {"ddp_bucket_mb": "whole"}
+        if opt == "bucketsmall":                                            # many small pieces
+            extra = {"ddp_bucket_mb": SMALL_BUCKET_MB}
+        plain = ("", "shares", "auto", "anneal", "bucketwhole", "bucketsmall")
+        w, step = run_pretrain(out, prec, optimizer=("adamw" if opt in plain else opt), extra=extra)
+        res = {"weights": w, "step": step, **LAST}
     elif mode == "switch-1to2":          # one process trained the first steps in this folder; two ranks carry on
         w, start, step = run_segment(out, STEPS, resume=True)
         res = {"weights": w, "start": start, "step": step}
@@ -272,7 +287,7 @@ def main() -> None:
     print(f"  pretrain {step_single} steps, dpo {dpo_single[3]} steps ✓")
 
     print("\n[3] torchrun x2 (fp32): ranks agree exactly, and match the single-process weights")
-    text = torchrun("pretrain-fp32")
+    text = text3 = torchrun("pretrain-fp32")
     a, b = load_ranks("pretrain-fp32")
     assert a["step"] == b["step"] == step_single, (a["step"], b["step"], step_single)
     same_weights(a["weights"], b["weights"], exact=True)
@@ -362,6 +377,45 @@ def main() -> None:
     mx21 = max(float((w21[k] - w_nm[k]).abs().max()) for k in w_nm)
     assert any(y0["weights"][k].ne(w_nm[k]).any() for k in w_nm), "the weights at the switch equal the final ones: the second job trained nothing"
     print(f"  1 -> 2 processes at step {SWITCH_AT}: max |diff| vs one uninterrupted process {mx12:.1e}; 2 -> 1: {mx21:.1e} ✓")
+
+    print("\n[6c] the pieces the gradient travels in: the config sets their size, and no weight depends on it")
+    said = torchrun("pretrain-fp32-bucketwhole")
+    torchrun("pretrain-fp32-bucketsmall")
+    w0, w1 = load_ranks("pretrain-fp32-bucketwhole")
+    t0, t1 = load_ranks("pretrain-fp32-bucketsmall")
+    grad = a["grad_bytes"]
+    assert a["cap"] == 25 * 2 ** 20, f"without the setting DDP should keep its own 25 MB, not {a['cap']} bytes"
+    assert w0["cap"] == w1["cap"] and grad <= w0["cap"] < grad + 2 * 2 ** 20, \
+        f"'whole' should give a cap just above the gradient's {grad} bytes, not {w0['cap']}"
+    assert t0["cap"] == t1["cap"] == int(SMALL_BUCKET_MB * 2 ** 20), f"{SMALL_BUCKET_MB} MB asked, DDP got {t0['cap']} bytes"
+    line = f"in pieces of up to {w0['cap'] / 2 ** 20:,.0f} MB (ddp_bucket_mb: whole)"
+    assert line in said, f"the trainer did not say what DDP was given ({line!r} not in its output)"
+    assert "ddp_bucket_mb" not in text3, "a run without the setting should not print a line about it"
+    assert sum(w0["buckets"]) == sum(t0["buckets"]) == grad, (w0["buckets"], t0["buckets"], grad)
+    assert len(w0["buckets"]) == 1 and len(t0["buckets"]) >= 6, \
+        f"'whole' should travel as one piece and the small cap as many: {len(w0['buckets'])} and {len(t0['buckets'])} pieces"
+    for other, name in ((w0, "whole"), (w1, "whole, rank 1"), (t0, "small"), (t1, "small, rank 1")):
+        try:
+            same_weights(other["weights"], a["weights"], exact=True)
+        except AssertionError as e:
+            raise AssertionError(f"bucket size {name}: the weights differ from the run with PyTorch's own size ({e})")
+    for mod in (torch.nn.Linear(2000, 2000), torch.nn.Linear(1200, 1500).double()):     # 16 MB of float32, 14 MB of float64
+        need = sum(p.numel() * p.element_size() for p in mod.parameters())
+        got = D.bucket_cap_mb(mod, "whole") * 2 ** 20
+        assert need <= got < need + 2 * 2 ** 20, f"'whole' for a gradient of {need} bytes gave a cap of {got:.0f}"
+    part = torch.nn.Linear(2000, 2000)
+    part.weight.requires_grad_(False)                # a frozen tensor has no gradient to send
+    assert D.bucket_cap_mb(part, "whole") * 2 ** 20 < 3 * 2 ** 20, D.bucket_cap_mb(part, "whole")
+    assert D.bucket_cap_mb(part, None) is None and D.bucket_cap_mb(part, "") is None
+    assert D.bucket_cap_mb(part, 40) == 40.0 and D.bucket_cap_mb(part, 0.5) == 0.5 and D.bucket_cap_mb(part, " Whole ") == 2.0
+    for bad in (0, -3, True, "big", [5]):
+        try:
+            D.bucket_cap_mb(build_model(tok.vocab_size), bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"ddp_bucket_mb {bad!r} was accepted")
+    print(f"  gradient {grad:,} bytes: {len(a['buckets'])} piece(s) by default, {len(w0['buckets'])} with whole, "
+          f"{len(t0['buckets'])} with {SMALL_BUCKET_MB} MB; all three end on the same weights bit for bit ✓")
 
     print("\n[7] pause: stop file seen by rank 0 only -> every rank exits cleanly")
     text = torchrun("pause")
