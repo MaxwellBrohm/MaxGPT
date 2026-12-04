@@ -19,8 +19,23 @@ while [ $# -gt 0 ]; do
     case "$1" in --out) out="$2"; shift;; --stop-file) stop="$2"; shift;; esac
     shift
 done
+case "$all" in *" --max-steps "*)       # the trial a job runs in a folder of its own before it asks for a hand-over
+    echo "$all" >> "${DRY_LOG:-/dev/null}"
+    [ -n "${DRY_LOG:-}" ] && echo $$ > "$DRY_LOG.pid"
+    case "${FAKE_DRY:-ok}" in
+        ok)     mkdir -p "$out/checkpoints"; echo '{"path": "ckpt.pt", "step": 2}' > "$out/checkpoints/latest.json"; exit 0;;
+        slow)   for _ in $(seq 1 $(( ${FAKE_DRY_SECS:-4} * 10 ))); do sleep 0.1; done
+                mkdir -p "$out/checkpoints"; echo '{"path": "ckpt.pt", "step": 2}' > "$out/checkpoints/latest.json"; exit 0;;
+        late)   mkdir -p "$out/checkpoints"; echo '{"path": "ckpt.pt", "step": 2}' > "$out/checkpoints/latest.json"; exit 3;;
+        short)  mkdir -p "$out/checkpoints"; echo '{"path": "ckpt.pt", "step": 1}' > "$out/checkpoints/latest.json"; exit 0;;
+        nockpt) exit 0;;
+        fail)   exit 1;;
+        hang)   trap '' TERM; for _ in $(seq 1 300); do sleep 0.1; done; exit 9;;
+    esac;;
+esac
 echo "invoked" >> "$out/LAUNCHED"
 echo "$all" > "$out/ARGS"
+cp "$out/LOCK/owner" "$out/OWNER_SEEN" 2>/dev/null       # the lock line as the trainer finds it
 [ -n "${FAKE_STEP:-}" ] && { mkdir -p "$out/checkpoints"; echo "{\"path\": \"ckpt.pt\", \"step\": $FAKE_STEP}" > "$out/checkpoints/latest.json"; }
 [ -e "$stop" ] && echo "stale" >> "$out/STALE_STOP_SEEN"
 case "${FAKE_MODE:-finish}" in
@@ -318,22 +333,22 @@ kill -TERM "$B"; wait "$B"; rc=$?
 case "$(owner r20)" in "pid $A 1 "*) ;; *) fail "r20: the owner must be unchanged: '$(owner r20)'";; esac
 wait "$A"
 
-echo "[21] queue_run.sh asks for one link per size, each with its own name, cores, memory and limit"
+echo "[21] queue_run.sh asks for one link per size, each with its own name, cores, memory, limit and stop signal"
 QR="$PWD/slurm/aces/queue_run.sh"
 cat > "$T/bin/sbatch" <<'SB'
 #!/bin/bash
 echo "${MAXGPT_GPUS:-unset}|${MAXGPT_PAUSE_AT_STEP:-unset}| $* " >> "$SB_LOG"
-echo "job=${SLURM_JOB_ID:-unset} mem=${SLURM_MEM_PER_NODE:-unset} sb=${SBATCH_TIMELIMIT:-unset} tmp=${TMPDIR:-unset} cuda=${CUDA_VISIBLE_DEVICES:-unset} begin=${MAXGPT_BEGIN:-unset} ifnone=${MAXGPT_IF_NONE:-unset} run=${MAXGPT_RUN:-unset} pause=${MAXGPT_PAUSE_AT_STEP:-unset} requeue=[${MAXGPT_REQUEUE-unset}]" >> "$SB_LOG.env"
+echo "job=${SLURM_JOB_ID:-unset} mem=${SLURM_MEM_PER_NODE:-unset} sb=${SBATCH_TIMELIMIT:-unset} tmp=${TMPDIR:-unset} cuda=${CUDA_VISIBLE_DEVICES:-unset} begin=${MAXGPT_BEGIN:-unset} ifnone=${MAXGPT_IF_NONE:-unset} time=${MAXGPT_TIME:-unset} run=${MAXGPT_RUN:-unset} pause=${MAXGPT_PAUSE_AT_STEP:-unset} requeue=[${MAXGPT_REQUEUE-unset}]" >> "$SB_LOG.env"
 echo "9001;aces"
 SB
 chmod +x "$T/bin/sbatch"
 out="$(PATH="$T/bin:$PATH" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" -A acct9 1 2 4)"; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 3 ] || fail "queue_run: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
 sbhas() { grep -q -F -- "$1" "$T/sb.log" || fail "queue_run: expected '$1' in: $(cat "$T/sb.log")"; }
-sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1 --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 2-00:00:00 slurm/aces/pretrain.sbatch "
-sbhas "2|19072| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 slurm/aces/pretrain.sbatch "
-sbhas "4|19072| --parsable -A acct9 -J maxgpt-ultra-g4 --gres=gpu:h100:4 --cpus-per-task=8 --mem=160G -t 1-00:00:00 slurm/aces/pretrain.sbatch "
-echo "$out" | grep -q "queued a 4-GPU link: job 9001 (maxgpt-ultra-g4, limit 1-00:00:00, 8 cores)" || fail "queue_run: $out"
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1 --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+sbhas "2|19072| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+sbhas "4|19072| --parsable -A acct9 -J maxgpt-ultra-g4 --gres=gpu:h100:4 --cpus-per-task=8 --mem=160G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+echo "$out" | grep -q "queued a 4-GPU link: job 9001 (maxgpt-ultra-g4, limit 2-00:00:00, 8 cores)" || fail "queue_run: $out"
 [ "$(grep -c "pause=19072 requeue=\[bash slurm/aces/queue_run.sh -A acct9\]$" "$T/sb.log.env")" = 3 ] || fail "queue_run: each link must be told how to queue its successor, with the pause step: $(cat "$T/sb.log.env")"
 rm -f "$T/sb.log" "$T/sb.log.env"
 out="$(PATH="$T/bin:$PATH" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" -n -A acct9 1 4)"; rc=$?
@@ -355,7 +370,8 @@ out="$(PATH="$T/bin:$PATH" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_
 [ $rc -eq 0 ] && grep -q "pause=19072 requeue=\[\]$" "$T/sb.log.env" || fail "queue_run --once must queue a link that queues nothing itself: rc=$rc $(cat "$T/sb.log.env" 2>&1)"
 rm -f "$T/sb.log" "$T/sb.log.env"
 out="$(PATH="$T/bin:$PATH" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_CORES_PER_GPU=3 MAXGPT_TIME=06:00:00 bash "$QR" -A acct9 2)"; rc=$?
-sbhas "--gres=gpu:h100:2 --cpus-per-task=6 --mem=96G -t 06:00:00 "
+sbhas "-J maxgpt-ultra-g2-360m --gres=gpu:h100:2 --cpus-per-task=6 --mem=96G -t 06:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+grep -q "time=06:00:00 run=unset pause=19072 requeue=\[bash slurm/aces/queue_run.sh -A acct9\]$" "$T/sb.log.env" || fail "queue_run: a link with a limit of its own must carry it, for its successors: $(cat "$T/sb.log.env")"
 
 echo "[22] with MAXGPT_REQUEUE the links keep the queue stocked: a successor at the time limit, a later look when the run is in bigger hands"
 cat > "$T/fake_requeue.sh" <<'RQ'
@@ -459,24 +475,30 @@ echo "$*" >> "$SC_LOG"
 SC
 chmod +x "$T/bin/scontrol"
 echo 777 > "$T/sq2/name_maxgpt-ultra-g1"
-out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" MAXGPT_BEGIN=now+6hours MAXGPT_IF_NONE=1 MAXGPT_RUN=runs/x \
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_BEGIN=now+6hours MAXGPT_IF_NONE=1 MAXGPT_RUN=runs/x \
        SLURM_JOB_ID=999 SLURM_MEM_PER_NODE=2048 SBATCH_TIMELIMIT=5 TMPDIR=/tmp/job.999 CUDA_VISIBLE_DEVICES=0 bash "$QR" --no-pause -A acct9 1 2)"; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] || fail "queue_run if-none: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
-echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing another" || fail "queue_run if-none: $out"
-sbhas "2|unset| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 --begin=now+6hours slurm/aces/pretrain.sbatch "
+echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing another, and it may start from now+6hours$" || fail "queue_run if-none: $out"
+[ "$(cat "$T/sc.log" 2>/dev/null)" = "update JobId=777 StartTime=now+6hours" ] || fail "queue_run if-none: the waiting link's start should be moved: '$(cat "$T/sc.log" 2>&1)'"
+sbhas "2|unset| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 --signal=B:USR1@900 --begin=now+6hours slurm/aces/pretrain.sbatch "
 echo "$out" | grep -q "queued a 2-GPU link: job 9001 (maxgpt-ultra-g2, limit 2-00:00:00, 4 cores, not before now+6hours)" || fail "queue_run begin: $out"
-[ "$(cat "$T/sb.log.env")" = "job=unset mem=unset sb=unset tmp=unset cuda=unset begin=unset ifnone=unset run=runs/x pause=unset requeue=[bash slurm/aces/queue_run.sh --no-pause -A acct9]" ] || fail "queue_run: the new job must not inherit the calling job's own facts, and must keep the run's settings: $(cat "$T/sb.log.env")"
-rm -f "$T/sb.log" "$T/sb.log.env"
+[ "$(cat "$T/sb.log.env")" = "job=unset mem=unset sb=unset tmp=unset cuda=unset begin=unset ifnone=unset time=unset run=runs/x pause=unset requeue=[bash slurm/aces/queue_run.sh --no-pause -A acct9]" ] || fail "queue_run: the new job must not inherit the calling job's own facts, and must keep the run's settings: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env" "$T/sc.log"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_IF_NONE=1 bash "$QR" --no-pause -A acct9 1)"
+[ ! -e "$T/sc.log" ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing another$" || fail "queue_run if-none without a begin time must change nothing: $out '$(cat "$T/sc.log" 2>&1)'"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_IF_NONE=1 MAXGPT_BEGIN=now+9minutes bash "$QR" -n --no-pause -A acct9 1)"
+[ ! -e "$T/sc.log" ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "not queueing another (would run: scontrol update JobId=777 StartTime=now+9minutes)$" || fail "queue_run -n if-none must change nothing: $out"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" bash "$QR" --no-pause -A acct9 1)"          # without MAXGPT_IF_NONE the waiting link is no obstacle
 [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] && ! grep -q -- "--begin" "$T/sb.log" || fail "queue_run plain: $out $(cat "$T/sb.log" 2>&1)"
-printf '501 maxgpt-ultra-g1\n502 maxgpt-proxy\n503 maxgpt-ultra-g4\n504 maxgpt-ultra-g4x\n' > "$T/sq2/pending"
+printf '501 maxgpt-ultra-g1\n502 maxgpt-proxy\n503 maxgpt-ultra-g4\n504 maxgpt-ultra-g4x\n505 maxgpt-ultra-g1-55m\n506 maxgpt-ultra-g1-55\n507 maxgpt-ultra-g1-m\n' > "$T/sq2/pending"
 rm -f "$T/sb.log" "$T/sc.log"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" bash "$QR" -A acct9 --wake)"; rc=$?
 [ $rc -eq 0 ] && [ ! -e "$T/sb.log" ] && [ "$(cat "$T/sc.log")" = "update JobId=501 StartTime=now
-update JobId=503 StartTime=now" ] || fail "queue_run --wake must touch only this run's waiting links and submit nothing: rc=$rc '$(cat "$T/sc.log" 2>&1)' $out"
+update JobId=503 StartTime=now
+update JobId=505 StartTime=now" ] || fail "queue_run --wake must touch only this run's waiting links and submit nothing: rc=$rc '$(cat "$T/sc.log" 2>&1)' $out"
 rm -f "$T/sc.log"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" bash "$QR" -n -A acct9 --wake)"
-[ ! -e "$T/sc.log" ] && [ "$(echo "$out" | grep -c "^would run: scontrol update JobId=")" = 2 ] || fail "queue_run -n --wake must change nothing: $out"
+[ ! -e "$T/sc.log" ] && [ "$(echo "$out" | grep -c "^would run: scontrol update JobId=")" = 3 ] || fail "queue_run -n --wake must change nothing: $out"
 
 echo "[24] the two scripts together: a link queued by queue_run.sh that stops at its limit queues its successor through it"
 rm -f "$T/sb.log" "$T/sb.log.env" "$T/sc.log"; mkdir -p "$T/sq3"
@@ -489,8 +511,8 @@ A=$!
 until_true '[ -f "$T/r24/LAUNCHED" ]' || fail "r24: never started: $(cat "$T/r24.log")"
 touch "$T/r24/STOP"; wait "$A"; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] || fail "r24: rc=$rc $(cat "$T/sb.log" 2>&1) $(cat "$T/r24.log")"
-sbhas "2|19072| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 slurm/aces/pretrain.sbatch "
-grep -q "begin=unset ifnone=unset run=r24 pause=19072 requeue=\[bash slurm/aces/queue_run.sh -A acct9\]$" "$T/sb.log.env" || fail "r24: the successor's settings: $(cat "$T/sb.log.env")"
+sbhas "2|19072| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+grep -q "begin=unset ifnone=unset time=unset run=r24 pause=19072 requeue=\[bash slurm/aces/queue_run.sh -A acct9\]$" "$T/sb.log.env" || fail "r24: the successor's settings: $(cat "$T/sb.log.env")"
 [ "$(cat "$T/sc.log")" = "update JobId=601 StartTime=now" ] || fail "r24: the waiting 4-GPU link should have been woken, and only it: '$(cat "$T/sc.log" 2>&1)'"
 grep -q "queued a 2-GPU link: job 9001" "$T/r24.log" && grep -q "asked for another 2-GPU link to carry on from step 12" "$T/r24.log" || fail "r24: $(cat "$T/r24.log")"
 # and when a link of that size is already waiting, the stopping link does not add a second one
@@ -501,6 +523,338 @@ A=$!
 until_true '[ -f "$T/r24b/LAUNCHED" ]' || fail "r24b: never started"
 touch "$T/r24b/STOP"; wait "$A"
 [ ! -e "$T/sb.log" ] && grep -q "a 2-GPU link is already waiting (job 610): not queueing another" "$T/r24b.log" || fail "r24b: $(cat "$T/sb.log" 2>&1) $(cat "$T/r24b.log")"
+
+echo "[25] a job that knows its time limit signs the lock with it, and the run goes to the job that can train it for longer"
+mkdir -p "$T/r25a"; t0=$(date +%s); bg r25a MAXGPT_RUN=r25a MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=1000; A=$BG
+until_true '[ -f "$T/r25a/LAUNCHED" ]' || fail "r25a: never started"
+set -- $(owner r25a)
+[ "$#" -eq 6 ] && [ "$1 $2 $3" = "pid $A 1" ] && [ "$6" -ge $((t0 + 1000)) ] && [ "$6" -le $((t0 + 1015)) ] || fail "r25a: the lock line should end with the job's deadline ($t0 + 1000): '$(owner r25a)'"
+bg r25a2 MAXGPT_RUN=r25a MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=50000; B=$BG      # same size, far more time: it takes over
+wait "$A"; rc=$?
+[ $rc -eq 0 ] && grep -q "handing the run to pid $B 1 " "$T/r25a.log" || fail "r25a: the link with little time left should hand over: rc=$rc $(cat "$T/r25a.log") $(cat "$T/r25a2.log")"
+until_true '[ "$(launches r25a)" = 2 ]' || fail "r25a: the link with more time never trained: $(cat "$T/r25a2.log")"
+grep -q "is training this run on 1 GPU(s); this job has 1: asking it to checkpoint and hand over (it can still train for [0-9]* GPU-minutes, this job for 833)" "$T/r25a2.log" || fail "r25a: $(cat "$T/r25a2.log")"
+case "$(owner r25a)" in "pid $B 1 "*) ;; *) fail "r25a: the lock should now name the newcomer: '$(owner r25a)'";; esac
+touch "$T/r25a/STOP"; wait "$B"
+# a link that hands the run over asks for its next look by the newcomer's deadline
+mkdir -p "$T/r25n"; bg r25n MAXGPT_RUN=r25n MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=2 MAXGPT_LIMIT_S=2000 "$RQ" RQ_LOG="$T/r25n.rq"; A=$BG
+until_true '[ "$(rqn r25n)" = 1 ]' || fail "r25n: never started"
+bg r25n2 MAXGPT_RUN=r25n MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=4100; B=$BG
+wait "$A"; wait "$B"
+[ "$(rq r25n | tail -n 1)" = "begin=now+50minutes|ifnone=1|args=1" ] && [ "$(rqn r25n)" = 2 ] || fail "r25n: '$(rq r25n)' $(cat "$T/r25n.log")"
+# under Slurm the deadline is the one the scheduler gave the job
+mkdir -p "$T/r25h"
+sl r25h MAXGPT_RUN=r25h SLURM_JOB_ID=225 CUDA_VISIBLE_DEVICES=0 SLURM_JOB_START_TIME=1999990000 SLURM_JOB_END_TIME=1999999999 FAKE_MODE=finish
+set -- $(cat "$T/r25h/OWNER_SEEN" 2>/dev/null); [ "$#" -eq 6 ] && [ "$1 $2 $3 $6" = "slurm 225 1 1999999999" ] || fail "r25h: under Slurm the deadline is SLURM_JOB_END_TIME: '$(cat "$T/r25h/OWNER_SEEN" 2>&1)' $(cat "$T/r25h.log")"
+# same size and about the same time left: the newcomer leaves, and asks for a look when a link like it would be of use
+mkdir -p "$T/r25b"; bg r25b MAXGPT_RUN=r25b MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=36000; A=$BG
+until_true '[ -f "$T/r25b/LAUNCHED" ]' || fail "r25b: never started"
+fg r25b2 MAXGPT_RUN=r25b MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r25b.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25b)" = "begin=now+200minutes|ifnone=1|args=1" ] && [ "$(launches r25b)" = 1 ] && [ ! -e "$T/r25b/STOP" ] && [ ! -e "$T/r25b/WAITING" ] || fail "r25b: rc=$rc '$(rq r25b)' $(ls "$T/r25b") $(cat "$T/r25b2.log")"
+grep -q "this job has 1: nothing to do (it can still train for [0-9]* GPU-minutes, this job for 600)" "$T/r25b2.log" || fail "r25b: $(cat "$T/r25b2.log")"
+# more time, but less than half as much again: not worth a restart
+fg r25b3 MAXGPT_RUN=r25b MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=40500 "$RQ" RQ_LOG="$T/r25b3.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25b3)" = "begin=now+150minutes|ifnone=1|args=1" ] && [ ! -e "$T/r25b/STOP" ] || fail "r25b3: rc=$rc '$(rq r25b3)' $(cat "$T/r25b3.log")"
+# half as much again is enough
+bg r25b4 MAXGPT_RUN=r25b MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=54100; B=$BG
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r25b/DONE" ] && [ "$(launches r25b)" = 2 ] || fail "r25b4: a job with half as much time again should take over: rc=$rc $(cat "$T/r25b4.log")"
+# many times the other's time, but under the least gain a take-over must bring (15 minutes)
+mkdir -p "$T/r25f"; bg r25f MAXGPT_RUN=r25f MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=100; A=$BG
+until_true '[ -f "$T/r25f/LAUNCHED" ]' || fail "r25f: never started"
+fg r25f2 MAXGPT_RUN=r25f MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=600 "$RQ" RQ_LOG="$T/r25f.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25f)" = "begin=now+5minutes|ifnone=1|args=1" ] && [ ! -e "$T/r25f/STOP" ] && [ "$(launches r25f)" = 1 ] || fail "r25f: rc=$rc '$(rq r25f)' $(cat "$T/r25f2.log")"
+fg r25f3 MAXGPT_RUN=r25f MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=600 MAXGPT_RENEW_GAIN=400 MAXGPT_HANDOFF_WAIT=20; rc=$?   # the least gain is a setting
+wait "$A"
+[ $rc -eq 0 ] && [ -f "$T/r25f/DONE" ] || fail "r25f3: with a least gain of 400 seconds the job should take over: rc=$rc $(cat "$T/r25f3.log")"
+# a smaller job with far more time takes over from a bigger one that is about to end
+mkdir -p "$T/r25c"; bg r25c MAXGPT_RUN=r25c MAXGPT_GPUS=4 FAKE_MODE=train MAXGPT_LIMIT_S=30; A=$BG
+until_true '[ -f "$T/r25c/LAUNCHED" ]' || fail "r25c: never started"
+bg r25c2 MAXGPT_RUN=r25c MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=50000; B=$BG
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r25c/DONE" ] && grep -q "pid $A is training this run on 4 GPU(s); this job has 1: asking it to checkpoint and hand over" "$T/r25c2.log" || fail "r25c: rc=$rc $(cat "$T/r25c2.log")"
+# a bigger job with little time leaves a smaller one with a lot alone
+mkdir -p "$T/r25d"; bg r25d MAXGPT_RUN=r25d MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=30000; A=$BG
+until_true '[ -f "$T/r25d/LAUNCHED" ]' || fail "r25d: never started"
+fg r25d2 MAXGPT_RUN=r25d MAXGPT_GPUS=2 FAKE_MODE=finish MAXGPT_LIMIT_S=1000 "$RQ" RQ_LOG="$T/r25d.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25d)" = "begin=now+6hours|ifnone=1|args=2" ] && [ ! -e "$T/r25d/STOP" ] && [ "$(launches r25d)" = 1 ] || fail "r25d: rc=$rc '$(rq r25d)' $(cat "$T/r25d2.log")"
+# when only one of the two deadlines is known the old rule holds: the bigger job wins, an equal one leaves
+fg r25d3 MAXGPT_RUN=r25d MAXGPT_GPUS=1 FAKE_MODE=finish "$RQ" RQ_LOG="$T/r25d3.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25d3)" = "begin=now+6hours|ifnone=1|args=1" ] && [ ! -e "$T/r25d/STOP" ] || fail "r25d3: rc=$rc '$(rq r25d3)' $(cat "$T/r25d3.log")"
+touch "$T/r25d/STOP"; wait "$A"
+mkdir -p "$T/r25j"; bg r25j MAXGPT_RUN=r25j MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=7200; A=$BG   # a newcomer that does not know its own limit cannot say when it would be of use
+until_true '[ -f "$T/r25j/LAUNCHED" ]' || fail "r25j: never started"
+fg r25j2 MAXGPT_RUN=r25j MAXGPT_GPUS=1 FAKE_MODE=finish "$RQ" RQ_LOG="$T/r25j.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25j)" = "begin=now+6hours|ifnone=1|args=1" ] || fail "r25j: rc=$rc '$(rq r25j)' $(cat "$T/r25j2.log")"
+touch "$T/r25j/STOP"; wait "$A"
+mkdir -p "$T/r25o"; bg r25o MAXGPT_RUN=r25o MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=150000; A=$BG   # a later look of a week does not cut a computed one short
+until_true '[ -f "$T/r25o/LAUNCHED" ]' || fail "r25o: never started"
+fg r25o2 MAXGPT_RUN=r25o MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=600 MAXGPT_RECHECK=now+1week "$RQ" RQ_LOG="$T/r25o.rq"
+[ "$(rq r25o)" = "begin=now+2500minutes|ifnone=1|args=1" ] || fail "r25o: '$(rq r25o)' $(cat "$T/r25o2.log")"
+touch "$T/r25o/STOP"; wait "$A"
+mkdir -p "$T/r25e"; bg r25e MAXGPT_RUN=r25e MAXGPT_GPUS=1 FAKE_MODE=train; A=$BG          # the one in charge does not know its limit
+until_true '[ -f "$T/r25e/LAUNCHED" ]' || fail "r25e: never started"
+fg r25e2 MAXGPT_RUN=r25e MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=900000 "$RQ" RQ_LOG="$T/r25e.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(launches r25e)" = 1 ] && [ ! -e "$T/r25e/STOP" ] && [ "$(rq r25e)" = "begin=now+6hours|ifnone=1|args=1" ] || fail "r25e2: an equal job must leave when a deadline is unknown, for the usual later look: rc=$rc '$(rq r25e)' $(cat "$T/r25e2.log")"
+bg r25e3 MAXGPT_RUN=r25e MAXGPT_GPUS=2 FAKE_MODE=finish MAXGPT_LIMIT_S=10; B=$BG
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r25e/DONE" ] || fail "r25e3: a bigger job wins when a deadline is unknown: rc=$rc $(cat "$T/r25e3.log")"
+# with the same time left, four cards take over from one; and one card with three times the time leaves four alone
+mkdir -p "$T/r25l"; bg r25l MAXGPT_RUN=r25l MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=10000; A=$BG
+until_true '[ -f "$T/r25l/LAUNCHED" ]' || fail "r25l: never started"
+bg r25l2 MAXGPT_RUN=r25l MAXGPT_GPUS=4 FAKE_MODE=train MAXGPT_LIMIT_S=10000; B=$BG
+wait "$A"; rc=$?
+[ $rc -eq 0 ] || fail "r25l: the one-card link should hand over to four cards with the same time left: rc=$rc $(cat "$T/r25l2.log")"
+until_true '[ "$(launches r25l)" = 2 ]' || fail "r25l2: never trained: $(cat "$T/r25l2.log")"
+grep -q "this job has 4: asking it to checkpoint and hand over (it can still train for 16[67] GPU-minutes, this job for 66[67])" "$T/r25l2.log" || fail "r25l2: $(cat "$T/r25l2.log")"
+fg r25l3 MAXGPT_RUN=r25l MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=30000; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r25l/STOP" ] && [ "$(launches r25l)" = 2 ] || fail "r25l3: one card for 30,000 seconds is less than four for 10,000: rc=$rc $(cat "$T/r25l3.log")"
+touch "$T/r25l/STOP"; wait "$B"
+# a job that has asked for the run does not walk away because the seconds it waits count against it
+mkdir -p "$T/r25p"; bg r25p MAXGPT_RUN=r25p MAXGPT_GPUS=1 FAKE_MODE=stubborn FAKE_SECS=8 MAXGPT_LIMIT_S=4000; A=$BG
+until_true '[ -f "$T/r25p/LAUNCHED" ]' || fail "r25p: never started"
+sleep 3
+fg r25p2 MAXGPT_RUN=r25p MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_LIMIT_S=1900 MAXGPT_HANDOFF_WAIT=30; rc=$?
+wait "$A"
+[ $rc -eq 0 ] && [ -f "$T/r25p/DONE" ] && [ "$(launches r25p)" = 2 ] || fail "r25p2: rc=$rc $(ls "$T/r25p") $(cat "$T/r25p2.log")"
+# the run changes hands while a job waits for it: its request is withdrawn and the question asked afresh
+mkdir -p "$T/r25q"; bg r25q MAXGPT_RUN=r25q MAXGPT_GPUS=1 FAKE_MODE=stubborn FAKE_SECS=5; A=$BG
+until_true '[ -f "$T/r25q/LAUNCHED" ]' || fail "r25q: never started"
+bg r25q2 MAXGPT_RUN=r25q MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_HANDOFF_WAIT=30; B=$BG
+until_true '[ -f "$T/r25q/WAITING" ] && [ -f "$T/r25q/STOP" ]' || fail "r25q2: never asked: $(cat "$T/r25q2.log")"
+echo "pid $$ 8 elsewhere 0 0" > "$T/r25q/LOCK/owner"
+wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r25q/STOP" ] && [ ! -e "$T/r25q/WAITING" ] && [ ! -f "$T/r25q/DONE" ] && grep -q "pid $$ is training this run on 8 GPU(s); this job has 4: nothing to do" "$T/r25q2.log" || fail "r25q2: rc=$rc $(ls "$T/r25q") $(cat "$T/r25q2.log")"
+wait "$A"; rm -rf "$T/r25q/LOCK"
+# the least gain counts per GPU: two cards for 800 seconds are not 15 minutes of training
+mkdir -p "$T/r25i"; bg r25i MAXGPT_RUN=r25i MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=100; A=$BG
+until_true '[ -f "$T/r25i/LAUNCHED" ]' || fail "r25i: never started"
+fg r25i2 MAXGPT_RUN=r25i MAXGPT_GPUS=2 FAKE_MODE=finish MAXGPT_LIMIT_S=800; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r25i/STOP" ] && [ "$(launches r25i)" = 1 ] || fail "r25i2: rc=$rc $(cat "$T/r25i2.log")"
+touch "$T/r25i/STOP"; wait "$A"
+# a lock line with a GPU count of 0 (damaged) still gets a later look at the usual time, not at once
+mkdir -p "$T/r25k/LOCK"; echo "pid $$ 0 somewhere 0 $(( $(date +%s) + 5000 ))" > "$T/r25k/LOCK/owner"
+fg r25k MAXGPT_RUN=r25k MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=600 "$RQ" RQ_LOG="$T/r25k.rq"; rc=$?
+[ $rc -eq 0 ] && [ ! -f "$T/r25k/LAUNCHED" ] && [ "$(rq r25k)" = "begin=now+6hours|ifnone=1|args=1" ] || fail "r25k: rc=$rc '$(rq r25k)' $(cat "$T/r25k.log")"
+# two jobs want the run: the one already waiting keeps its place unless the newcomer can do half as much again
+mkdir -p "$T/r25g"; bg r25g MAXGPT_RUN=r25g MAXGPT_GPUS=1 FAKE_MODE=stubborn FAKE_SECS=6 MAXGPT_LIMIT_S=1000; A=$BG
+until_true '[ -f "$T/r25g/LAUNCHED" ]' || fail "r25g: never started"
+bg r25g_w MAXGPT_RUN=r25g MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=5000 MAXGPT_HANDOFF_WAIT=30; W=$BG
+until_true 'case "$(head -n 1 "$T/r25g/WAITING" 2>/dev/null)" in "pid '"$W"' "*) true;; *) false;; esac' || fail "r25g: the first job never asked: $(cat "$T/r25g_w.log")"
+fg r25g_n1 MAXGPT_RUN=r25g MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=6000; rc=$?
+[ $rc -eq 0 ] && grep -q "pid $W (1 GPU(s)) is waiting to take over this run; this job has 1: nothing to do" "$T/r25g_n1.log" || fail "r25g: a newcomer with about as much time must leave the waiting job its place: rc=$rc $(cat "$T/r25g_n1.log")"
+case "$(head -n 1 "$T/r25g/WAITING" 2>/dev/null)" in "pid $W "*) ;; *) fail "r25g: the waiting job lost its place: '$(cat "$T/r25g/WAITING" 2>&1)'";; esac
+bg r25g_n2 MAXGPT_RUN=r25g MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=50000 MAXGPT_HANDOFF_WAIT=30; N=$BG
+wait "$W"; rc=$?
+[ $rc -eq 0 ] && grep -q "pid $N (1 GPU(s)) is waiting to take over this run; this job has 1: nothing to do" "$T/r25g_w.log" || fail "r25g: the first waiting job should give way to one with ten times its time: rc=$rc $(cat "$T/r25g_w.log")"
+wait "$A"
+until_true '[ "$(launches r25g)" = 2 ]' || fail "r25g: the job with the most time never trained: $(cat "$T/r25g_n2.log")"
+case "$(owner r25g)" in "pid $N 1 "*) ;; *) fail "r25g: the lock should name the job with the most time: '$(owner r25g)'";; esac
+touch "$T/r25g/STOP"; wait "$N"
+
+echo "[26] a link that knows its limit puts its successor in line when it starts, for the moment it could take over"
+mkdir -p "$T/r26a"; bg r26a MAXGPT_RUN=r26a MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=9 MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r26a.rq"; A=$BG
+until_true '[ "$(rqn r26a)" = 1 ]' || fail "r26a: nothing was queued at the start: $(cat "$T/r26a.log")"
+kill -0 "$A" 2>/dev/null && [ "$(rq r26a)" = "begin=now+200minutes|ifnone=1|args=1" ] || fail "r26a: '$(rq r26a)' $(cat "$T/r26a.log")"
+grep -q "asked for another 1-GPU link to take the run over later" "$T/r26a.log" || fail "r26a: $(cat "$T/r26a.log")"
+touch "$T/r26a/STOP"; wait "$A"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r26a)" = "begin=now+200minutes|ifnone=1|args=1
+begin=|ifnone=1|args=1
+begin=|ifnone=|args=--wake" ] || fail "r26a: at its end the link still asks for a successor and wakes the others: rc=$rc '$(rq r26a)'"
+mkdir -p "$T/r26b"; echo 1 > "$T/r26b/STRIKES"            # after a link that got nowhere, the next one waits to see that it trains
+bg r26b MAXGPT_RUN=r26b MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=9 MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r26b.rq"; A=$BG
+until_true '[ -f "$T/r26b/LAUNCHED" ]' || fail "r26b: never started"
+sleep 1; [ "$(rqn r26b)" = 0 ] || fail "r26b: no successor may be queued at the start while STRIKES is there: '$(rq r26b)'"
+touch "$T/r26b/STOP"; wait "$A"
+[ "$(rqn r26b)" = 2 ] && [ ! -e "$T/r26b/STRIKES" ] || fail "r26b: '$(rq r26b)'"
+mkdir -p "$T/r26c"; touch "$T/r26c/NOQUEUE"
+fg r26c MAXGPT_RUN=r26c MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r26c.rq"
+[ "$(rqn r26c)" = 0 ] || fail "r26c: NOQUEUE must also keep a starting link from queueing: '$(rq r26c)'"
+mkdir -p "$T/r26d"; fg r26d MAXGPT_RUN=r26d MAXGPT_GPUS=2 FAKE_MODE=finish MAXGPT_LIMIT_S=172800 "$RQ" RQ_LOG="$T/r26d.rq"
+[ "$(rq r26d)" = "begin=now+6hours|ifnone=1|args=2" ] || fail "r26d: a successor is never parked for longer than the later look: '$(rq r26d)'"
+mkdir -p "$T/r26e"; fg r26e MAXGPT_RUN=r26e MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=3300 MAXGPT_RECHECK=now+10minutes "$RQ" RQ_LOG="$T/r26e.rq"
+[ "$(rq r26e)" = "begin=now+10minutes|ifnone=1|args=1" ] || fail "r26e: the later look is a setting, read in minutes, hours or days: '$(rq r26e)'"
+mkdir -p "$T/r26f"; fg r26f MAXGPT_RUN=r26f MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=3600 "$RQ" RQ_LOG="$T/r26f.rq"
+[ "$(rq r26f)" = "begin=now+20minutes|ifnone=1|args=1" ] || fail "r26f: a one-hour link's successor is of use after a third of it: '$(rq r26f)'"
+mkdir -p "$T/r26g"; fg r26g MAXGPT_RUN=r26g MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=600 "$RQ" RQ_LOG="$T/r26g.rq"
+[ "$(rq r26g)" = "begin=now+10minutes|ifnone=1|args=1" ] || fail "r26g: a link shorter than the least gain is followed when it ends: '$(rq r26g)'"
+mkdir -p "$T/r26h"; fg r26h MAXGPT_RUN=r26h MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=200 "$RQ" RQ_LOG="$T/r26h.rq"
+[ "$(rq r26h)" = "begin=now+5minutes|ifnone=1|args=1" ] || fail "r26h: never sooner than five minutes: '$(rq r26h)'"
+mkdir -p "$T/r26i"; fg r26i MAXGPT_RUN=r26i MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=60 MAXGPT_MIN_LOOK=90 "$RQ" RQ_LOG="$T/r26i.rq"
+[ "$(rq r26i)" = "begin=now+2minutes|ifnone=1|args=1" ] || fail "r26i: the shortest wait is a setting, and a begin time is rounded up to whole minutes: '$(rq r26i)'"
+r26() { mkdir -p "$T/$1"; fg "$1" MAXGPT_RUN="$1" MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S="$2" "MAXGPT_RECHECK=$3" "$RQ" RQ_LOG="$T/$1.rq"
+        [ "$(rq "$1")" = "begin=$4|ifnone=1|args=1" ] || fail "$1: a limit of $2 seconds with a later look of '$3' should give '$4': '$(rq "$1")'"; }
+r26 r26j 3600 now+30minutes now+20minutes          # 20 minutes is sooner than the later look
+r26 r26j2 3600 now+15minutes now+15minutes
+r26 r26k 172800 now+1day now+960minutes
+r26 r26k2 172800 now+12hours now+12hours
+r26 r26l 3600 now+900 now+900                      # a bare number is seconds
+r26 r26l2 3600 now+1500 now+20minutes
+r26 r26m 3600 tomorrow now+20minutes               # any other begin time counts as six hours
+r26 r26m2 172800 tomorrow tomorrow
+r26 r26n 3600 now+soon now+20minutes
+r26 r26o 172800 now+1week now+960minutes
+r26 r26o2 3600 now+3blinks now+20minutes
+
+echo "[27] before a running trainer is asked to stop, the newcomer's own check must pass"
+cat > "$T/pf.sh" <<'PF'
+#!/bin/bash
+echo "called $*" >> "$PF_LOG"
+exit "${PF_RC:-0}"
+PF
+mkdir -p "$T/r27a"; bg r27a MAXGPT_RUN=r27a MAXGPT_GPUS=1 FAKE_MODE=train; A=$BG
+until_true '[ -f "$T/r27a/LAUNCHED" ]' || fail "r27a: never started"
+fg r27a2 MAXGPT_RUN=r27a MAXGPT_GPUS=4 FAKE_MODE=finish "MAXGPT_PREFLIGHT=bash $T/pf.sh" PF_LOG="$T/r27a.pf" PF_RC=1 "$RQ" RQ_LOG="$T/r27a.rq"; rc=$?
+[ $rc -eq 8 ] && [ "$(cat "$T/r27a.pf")" = "called " ] && [ ! -e "$T/r27a/STOP" ] && [ ! -e "$T/r27a/WAITING" ] && [ "$(launches r27a)" = 1 ] || fail "r27a: rc=$rc $(ls "$T/r27a") $(cat "$T/r27a2.log")"
+[ "$(rq r27a)" = "begin=now+6hours|ifnone=1|args=4" ] && grep -q "the check before a hand-over failed" "$T/r27a2.log" || fail "r27a: '$(rq r27a)' $(cat "$T/r27a2.log")"
+kill -0 "$A" 2>/dev/null || fail "r27a: the trainer in charge must be left alone"
+bg r27a3 MAXGPT_RUN=r27a MAXGPT_GPUS=4 FAKE_MODE=finish "MAXGPT_PREFLIGHT=bash $T/pf.sh" PF_LOG="$T/r27a3.pf" DRY_LOG="$T/r27a3.dry"; B=$BG
+wait "$A"; wait "$B"; rc=$?
+[ ! -e "$T/r27a3.dry" ] || fail "r27a3: no trial may run unless MAXGPT_DRYRUN_STEPS asks for one"
+[ $rc -eq 0 ] && [ -f "$T/r27a/DONE" ] && [ "$(grep -c called "$T/r27a3.pf")" = 1 ] || fail "r27a3: with the check passing the hand-over goes ahead, and the check runs once: rc=$rc $(cat "$T/r27a3.pf" 2>&1) $(cat "$T/r27a3.log")"
+mkdir -p "$T/r27b"; fg r27b MAXGPT_RUN=r27b MAXGPT_GPUS=4 FAKE_MODE=finish "MAXGPT_PREFLIGHT=bash $T/pf.sh" PF_LOG="$T/r27b.pf" PF_RC=1; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r27b/DONE" ] && [ ! -e "$T/r27b.pf" ] || fail "r27b: a run nobody is training needs no check: rc=$rc $(cat "$T/r27b.log")"
+
+echo "[28] a job with several GPUs, when none of its size has trained the run, tries the trainer in a folder of its own first"
+mkdir -p "$T/r28a"; bg r28a MAXGPT_RUN=r28a MAXGPT_GPUS=1 FAKE_MODE=train; A=$BG
+until_true '[ -f "$T/r28a/LAUNCHED" ]' || fail "r28a: never started"
+fg r28a_f MAXGPT_RUN=r28a MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=fail DRY_LOG="$T/r28a_f.dry" "$RQ" RQ_LOG="$T/r28a.rq"; rc=$?
+[ $rc -eq 8 ] && [ ! -e "$T/r28a/STOP" ] && [ ! -e "$T/r28a/WAITING" ] && [ "$(launches r28a)" = 1 ] && [ "$(rq r28a)" = "begin=now+6hours|ifnone=1|args=4" ] || fail "r28a_f: rc=$rc '$(rq r28a)' $(ls -a "$T/r28a") $(cat "$T/r28a_f.log")"
+grep -q -- " --data data/shards_train --out r28a/.dryrun.[0-9]* --max-steps 2 $" "$T/r28a_f.dry" && ! grep -q -e "--stop-file" -e "--pause-at-step" -e "--eval-data" "$T/r28a_f.dry" || fail "r28a_f: the trial's arguments: $(cat "$T/r28a_f.dry" 2>&1)"
+[ -z "$(ls -a "$T/r28a" | grep dryrun)" ] && [ -f "$T/r28a/TRIAL_FAILED.g4" ] && grep -q "the trial failed" "$T/r28a_f.log" || fail "r28a_f: the trial folder must be removed and the failure recorded: $(ls -a "$T/r28a") $(cat "$T/r28a_f.log")"
+fg r28a_n MAXGPT_RUN=r28a MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=nockpt; rc=$?
+[ $rc -eq 8 ] && [ ! -e "$T/r28a/STOP" ] || fail "r28a_n: a trial that leaves no checkpoint has failed: rc=$rc $(cat "$T/r28a_n.log")"
+fg r28a_s MAXGPT_RUN=r28a MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=short; rc=$?
+[ $rc -eq 8 ] && [ ! -e "$T/r28a/STOP" ] || fail "r28a_s: a trial that stops short of its steps has failed: rc=$rc $(cat "$T/r28a_s.log")"
+fg r28a_l MAXGPT_RUN=r28a MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=late; rc=$?
+[ $rc -eq 8 ] && [ ! -e "$T/r28a/STOP" ] || fail "r28a_l: a trial that ends with an error has failed, checkpoint or not: rc=$rc $(cat "$T/r28a_l.log")"
+bg r28a_t MAXGPT_RUN=r28a MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=slow FAKE_DRY_SECS=20 DRY_LOG="$T/r28a_t.dry"; B=$BG   # told to leave in the middle of its trial
+until_true '[ -s "$T/r28a_t.dry.pid" ]' || fail "r28a_t: the trial never started: $(cat "$T/r28a_t.log")"
+kill -TERM "$B"; wait "$B"; rc=$?
+[ $rc -eq 143 ] && [ -z "$(ls -a "$T/r28a" | grep dryrun)" ] && [ ! -e "$T/r28a/STOP" ] && [ ! -e "$T/r28a/WAITING" ] || fail "r28a_t: rc=$rc $(ls -a "$T/r28a") $(cat "$T/r28a_t.log")"
+until_true '! kill -0 "$(cat "$T/r28a_t.dry.pid")" 2>/dev/null' 30 || fail "r28a_t: the trial must be stopped when its job is told to leave"
+t0=$(date +%s); fg r28a_h MAXGPT_RUN=r28a MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=hang MAXGPT_DRYRUN_TIMEOUT=1; rc=$?
+[ $rc -eq 8 ] && [ $(( $(date +%s) - t0 )) -lt 15 ] && grep -q "did not finish within 1 seconds" "$T/r28a_h.log" && [ ! -e "$T/r28a/STOP" ] || fail "r28a_h: a trial that hangs is stopped: rc=$rc $(cat "$T/r28a_h.log")"
+kill -0 "$A" 2>/dev/null || fail "r28a: the trainer in charge must be left alone by failed trials"
+fg r28a_1 MAXGPT_RUN=r28a MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 DRY_LOG="$T/r28a_1.dry"            # an equal job leaves (no deadlines); nothing is tried
+[ ! -e "$T/r28a_1.dry" ] || fail "r28a_1: a job that does not ask for the run must not run a trial"
+bg r28a_ok MAXGPT_RUN=r28a MAXGPT_GPUS=4 FAKE_MODE=train FAKE_STEP=7 MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=ok DRY_LOG="$T/r28a_ok.dry"; B=$BG
+wait "$A"; rc=$?
+[ $rc -eq 0 ] || fail "r28a_ok: the trainer in charge should hand over after a passed trial: rc=$rc $(cat "$T/r28a_ok.log")"
+until_true '[ "$(launches r28a)" = 2 ] && [ -f "$T/r28a/RAN.g4" ]' || fail "r28a_ok: after the trial the job trains, and a job that has made a checkpoint leaves RAN.g4: $(ls -a "$T/r28a") $(cat "$T/r28a_ok.log")"
+[ "$(grep -c . "$T/r28a_ok.dry")" = 1 ] && [ -z "$(ls -a "$T/r28a" | grep dryrun)" ] && [ ! -e "$T/r28a/TRIAL_FAILED.g4" ] || fail "r28a_ok: one trial, its folder removed, the earlier failure note cleared: $(ls -a "$T/r28a")"
+touch "$T/r28a/STOP"; wait "$B"
+bg r28b MAXGPT_RUN=r28a MAXGPT_GPUS=2 FAKE_MODE=train FAKE_STEP=8; A=$BG                     # a 2-GPU job now trains the run (no trial asked for)
+until_true '[ "$(launches r28a)" = 3 ]' || fail "r28b: never started"
+bg r28b2 MAXGPT_RUN=r28a MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=fail DRY_LOG="$T/r28b2.dry"; B=$BG
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r28a/DONE" ] && [ ! -e "$T/r28b2.dry" ] || fail "r28b2: with RAN.g4 there, a 4-GPU job needs no trial: rc=$rc $(cat "$T/r28b2.dry" 2>&1) $(cat "$T/r28b2.log")"
+mkdir -p "$T/r28c"; bg r28c MAXGPT_RUN=r28c MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=100; A=$BG
+until_true '[ -f "$T/r28c/LAUNCHED" ]' || fail "r28c: never started"
+bg r28c2 MAXGPT_RUN=r28c MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=50000 MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=fail DRY_LOG="$T/r28c2.dry"; B=$BG
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r28c/DONE" ] && [ ! -e "$T/r28c2.dry" ] || fail "r28c2: a one-GPU job needs no trial: rc=$rc $(cat "$T/r28c2.log")"
+mkdir -p "$T/r28d"; fg r28d MAXGPT_RUN=r28d MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=fail DRY_LOG="$T/r28d.dry"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r28d/DONE" ] && [ ! -e "$T/r28d.dry" ] || fail "r28d: a run nobody is training needs no trial: rc=$rc"
+# the trainer in charge ends while the newcomer is still in its trial: the newcomer then simply trains, and has asked nobody
+mkdir -p "$T/r28e"; bg r28e MAXGPT_RUN=r28e MAXGPT_GPUS=1 FAKE_MODE=stubborn FAKE_SECS=2; A=$BG
+until_true '[ -f "$T/r28e/LAUNCHED" ]' || fail "r28e: never started"
+fg r28e2 MAXGPT_RUN=r28e MAXGPT_GPUS=4 FAKE_MODE=crash MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=slow FAKE_DRY_SECS=4; rc=$?
+wait "$A"
+[ $rc -eq 7 ] && [ "$(launches r28e)" = 2 ] && ! grep -q "asking it to checkpoint" "$T/r28e2.log" && [ ! -e "$T/r28e/NO_TAKEOVER.g4" ] || fail "r28e2: rc=$rc $(ls "$T/r28e") $(cat "$T/r28e2.log")"
+# the wait for a hand-over is counted from the moment of asking, not from the start of the trial
+mkdir -p "$T/r28f"; bg r28f MAXGPT_RUN=r28f MAXGPT_GPUS=1 FAKE_MODE=stubborn FAKE_SECS=9; A=$BG
+until_true '[ -f "$T/r28f/LAUNCHED" ]' || fail "r28f: never started"
+fg r28f2 MAXGPT_RUN=r28f MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=slow FAKE_DRY_SECS=4 MAXGPT_HANDOFF_WAIT=7; rc=$?
+wait "$A"
+[ $rc -eq 0 ] && [ -f "$T/r28f/DONE" ] || fail "r28f2: rc=$rc $(cat "$T/r28f2.log")"
+# a job that has not made a checkpoint of its own leaves no RAN note, while it runs or after
+mkdir -p "$T/r28g/checkpoints"; echo '{"path": "ckpt.pt", "step": 5}' > "$T/r28g/checkpoints/latest.json"
+bg r28g MAXGPT_RUN=r28g MAXGPT_GPUS=2 FAKE_MODE=train; A=$BG
+until_true '[ -f "$T/r28g/LAUNCHED" ]' || fail "r28g: never started"
+sleep 1.5; [ ! -e "$T/r28g/RAN.g2" ] || fail "r28g: RAN.g2 appeared without a new checkpoint"
+touch "$T/r28g/STOP"; wait "$A"
+[ ! -e "$T/r28g/RAN.g2" ] || fail "r28g: RAN.g2 was left by a link that made no progress"
+
+echo "[29] a job that took the run over and got nowhere keeps jobs of its size from taking it over again"
+mkdir -p "$T/r29"; bg r29a MAXGPT_RUN=r29 MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=3; A=$BG
+until_true '[ -f "$T/r29/LAUNCHED" ]' || fail "r29: never started"
+bg r29b MAXGPT_RUN=r29 MAXGPT_GPUS=4 FAKE_MODE=crash FAKE_STEP=3; B=$BG
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 7 ] && [ -f "$T/r29/NO_TAKEOVER.g4" ] && [ "$(cat "$T/r29/STRIKES")" = 1 ] && grep -q "NO_TAKEOVER.g4" "$T/r29b.log" || fail "r29b: rc=$rc $(ls "$T/r29") $(cat "$T/r29b.log")"
+[ ! -e "$T/r29/RAN.g4" ] || fail "r29b: a job that got nowhere must not leave RAN.g4"
+bg r29c MAXGPT_RUN=r29 MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=4 MAXGPT_LIMIT_S=100; A=$BG
+until_true '[ "$(launches r29)" = 3 ]' || fail "r29c: the next one-GPU link never started"
+fg r29d MAXGPT_RUN=r29 MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_LIMIT_S=50000 "$RQ" RQ_LOG="$T/r29d.rq"; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r29/STOP" ] && [ "$(launches r29)" = 3 ] && grep -q "nothing to do (NO_TAKEOVER.g4 is there" "$T/r29d.log" && [ "$(rq r29d)" = "begin=now+6hours|ifnone=1|args=4" ] || fail "r29d: rc=$rc '$(rq r29d)' $(cat "$T/r29d.log")"
+bg r29e MAXGPT_RUN=r29 MAXGPT_GPUS=2 FAKE_MODE=train FAKE_STEP=5; B=$BG                      # another size is not held back
+wait "$A"; rc=$?
+[ $rc -eq 0 ] || fail "r29e: a 2-GPU job may still take over: rc=$rc $(cat "$T/r29e.log")"
+until_true '[ "$(launches r29)" = 4 ]' || fail "r29e: never trained"
+touch "$T/r29/STOP"; wait "$B"
+[ ! -e "$T/r29/NO_TAKEOVER.g2" ] || fail "r29e: a job that trained must leave no such note"
+bg r29f MAXGPT_RUN=r29 MAXGPT_GPUS=4 FAKE_MODE=train FAKE_STEP=6; A=$BG                      # on a run nobody trains, a 4-GPU job may try again
+until_true '[ "$(launches r29)" = 5 ]' || fail "r29f: a 4-GPU job should train a run nobody is training: $(cat "$T/r29f.log")"
+touch "$T/r29/STOP"; wait "$A"
+[ ! -e "$T/r29/NO_TAKEOVER.g4" ] && [ -f "$T/r29/RAN.g4" ] || fail "r29f: progress clears the note: $(ls "$T/r29")"
+mkdir -p "$T/r29g"; bg r29g MAXGPT_RUN=r29g MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=3; A=$BG  # handing on to a still bigger job at once is not a failure
+until_true '[ -f "$T/r29g/LAUNCHED" ]' || fail "r29g: never started"
+bg r29g2 MAXGPT_RUN=r29g MAXGPT_GPUS=2 FAKE_MODE=train FAKE_STEP=3; B=$BG
+wait "$A"; until_true '[ "$(launches r29g)" = 2 ]' || fail "r29g2: never trained"
+bg r29g3 MAXGPT_RUN=r29g MAXGPT_GPUS=4 FAKE_MODE=finish; C=$BG
+wait "$B"; wait "$C"
+[ ! -e "$T/r29g/NO_TAKEOVER.g2" ] && [ ! -e "$T/r29g/STRIKES" ] || fail "r29g: $(ls "$T/r29g")"
+
+echo "[30] queue_run.sh: links of several lengths, each kind with its own name, and a link's successors are of its own kind"
+rm -f "$T/sb.log" "$T/sb.log.env"; mkdir -p "$T/sq4"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" -A acct9 1@0:55:00 1@2:25:00 1 4@1-00:00:00 2@48:00:00 1@10)"; rc=$?
+[ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 6 ] || fail "kinds: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1-55m --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 0:55:00 --signal=B:USR1@330 slurm/aces/pretrain.sbatch "
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1-145m --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 2:25:00 --signal=B:USR1@870 slurm/aces/pretrain.sbatch "
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1 --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+sbhas "4|19072| --parsable -A acct9 -J maxgpt-ultra-g4-1440m --gres=gpu:h100:4 --cpus-per-task=8 --mem=160G -t 1-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+sbhas "2|19072| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 48:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1-10m --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 10 --signal=B:USR1@300 slurm/aces/pretrain.sbatch "
+[ "$(sed -n 's/.* time=\([^ ]*\) run=.*/\1/p' "$T/sb.log.env" | tr '\n' ' ')" = "0:55:00 2:25:00 unset 1-00:00:00 unset 10 " ] || fail "kinds: each link carries its own limit unless it is the two days: $(cat "$T/sb.log.env")"
+echo "$out" | grep -q "queued a 1-GPU link: job 9001 (maxgpt-ultra-g1-55m, limit 0:55:00, 2 cores)" || fail "kinds: $out"
+rm -f "$T/sb.log" "$T/sb.log.env"                                    # the way a 55-minute link asks for its successor
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_TIME=0:55:00 MAXGPT_BEGIN=now+19minutes MAXGPT_IF_NONE=1 bash "$QR" -A acct9 1)"; rc=$?
+[ $rc -eq 0 ] || fail "kinds successor: rc=$rc $out"
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1-55m --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 0:55:00 --signal=B:USR1@330 --begin=now+19minutes slurm/aces/pretrain.sbatch "
+grep -q "begin=unset ifnone=unset time=0:55:00 run=unset pause=19072 requeue=\[bash slurm/aces/queue_run.sh -A acct9\]$" "$T/sb.log.env" || fail "kinds successor: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env"; echo 777 > "$T/sq4/name_maxgpt-ultra-g1"   # a waiting two-day link is no reason to skip a 55-minute one, and the other way round
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_IF_NONE=1 bash "$QR" -A acct9 1 1@0:55:00)"
+[ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] && grep -q -- "-J maxgpt-ultra-g1-55m " "$T/sb.log" && echo "$out" | grep -q "a 1-GPU link is already waiting (job 777)" || fail "kinds if-none: $out $(cat "$T/sb.log" 2>&1)"
+rm -f "$T/sb.log" "$T/sb.log.env" "$T/sq4/name_maxgpt-ultra-g1"; echo 778 > "$T/sq4/name_maxgpt-ultra-g1-55m"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_IF_NONE=1 bash "$QR" -A acct9 1 1@55)"
+[ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] && grep -q -- "-J maxgpt-ultra-g1 " "$T/sb.log" && echo "$out" | grep -q "a 1-GPU link is already waiting (job 778)" || fail "kinds if-none (2): $out $(cat "$T/sb.log" 2>&1)"
+rm -f "$T/sb.log" "$T/sb.log.env" "$T/sq4/name_maxgpt-ultra-g1-55m"
+for bad in 1@abc 1@ 1@0 1@5 1@3-00:00:00 1@1:2:3:4 3@1:00:00 @1:00:00 1@-5 "1@1 00" 1@1-2-3 1@1::2 1@:30; do
+    out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" -A acct9 1 "$bad" 2 2>&1)"; rc=$?
+    [ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] || fail "kinds: '$bad' must be refused before anything is submitted: rc=$rc $out"
+    [ "$(echo "$out" | grep -c .)" = 1 ] || fail "kinds: '$bad' must be refused with one line, not with the shell's own errors: $out"
+done
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" -n -A acct9 1@55:00 1@1-12 1@1-12:30 1@90 1@0-0:30:00)"   # minutes:seconds, days-hours, days-hours:minutes, minutes
+for want in "maxgpt-ultra-g1-55m .* -t 55:00 --signal=B:USR1@330 " "maxgpt-ultra-g1-2160m .* -t 1-12 --signal=B:USR1@900 " "maxgpt-ultra-g1-2190m .* -t 1-12:30 --signal=B:USR1@900 " \
+            "maxgpt-ultra-g1-90m .* -t 90 --signal=B:USR1@540 " "maxgpt-ultra-g1-30m .* -t 0-0:30:00 --signal=B:USR1@300 "; do
+    echo "$out" | grep -q -- "-J $want" || fail "kinds: every way sbatch writes a limit must be read the way sbatch reads it; missing '$want' in: $out"
+done
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_TIME=nonsense bash "$QR" -A acct9 1)"; rc=$?
+[ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] || fail "kinds: a bad MAXGPT_TIME must be refused: rc=$rc $out"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" -n -A acct9 1@08:09:10)"
+echo "$out" | grep -q "^would run: MAXGPT_GPUS=1 MAXGPT_PAUSE_AT_STEP=19072 sbatch --parsable -A acct9 -J maxgpt-ultra-g1-489m .* -t 08:09:10 --signal=B:USR1@900 slurm/aces/pretrain.sbatch$" || fail "kinds: leading zeros are decimal: $out"
+rm -f "$T/sb.log" "$T/sb.log.env"                                    # a two-day link asked for by name does not carry a limit left over in the environment
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_TIME=0:55:00 bash "$QR" -A acct9 1@2-00:00:00)"
+grep -q -- "-J maxgpt-ultra-g1 " "$T/sb.log" && grep -q " time=unset run=" "$T/sb.log.env" || fail "kinds: $out $(cat "$T/sb.log" "$T/sb.log.env" 2>&1)"
+grep -q '^#SBATCH --dependency' slurm/aces/pretrain.sbatch && fail "slurm/aces/pretrain.sbatch must not carry a job dependency: a link's successor has to be able to start while the link runs"
+# the two scripts together: a one-hour link puts its successor in line when it starts, through queue_run.sh
+mkdir -p "$T/r30"; rm -f "$T/sb.log" "$T/sb.log.env"
+( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq4" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_ROOT="$T" MAXGPT_LAUNCH="$T/fake_launch.sh" $FAST \
+  MAXGPT_RUN=r30 MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=4 MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_LIMIT_S=3600 MAXGPT_TIME=1:00:00 "MAXGPT_REQUEUE=bash slurm/aces/queue_run.sh -A acct9" && exec bash "$SCRIPT" ) > "$T/r30.log" 2>&1 &
+A=$!
+until_true '[ -f "$T/sb.log" ]' || fail "r30: nothing was queued at the start: $(cat "$T/r30.log")"
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1-60m --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 1:00:00 --signal=B:USR1@360 --begin=now+20minutes slurm/aces/pretrain.sbatch "
+touch "$T/r30/STOP"; wait "$A"
 
 rm -rf "$T"
 echo "ALL CHECKS PASSED"
