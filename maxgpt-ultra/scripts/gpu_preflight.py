@@ -9,6 +9,10 @@ A card can also hang: on 4 Dec 2026 the first operation on one card of a node ne
 for any process, while the node's other cards answered in half a second. So the whole check has
 a time limit (--timeout, 120 seconds), after which it fails and names the card it was waiting for.
 
+And a card can be gone: the same day a node showed seven of its eight cards to every job after
+one of them was lost, and the seven were healthy. So the cards a job can see are counted against
+the cards it was given (--expect, by default from the job's environment).
+
     python scripts/gpu_preflight.py --min-free-gb 60
 """
 import argparse
@@ -48,16 +52,38 @@ def start_watchdog(seconds: float, progress: dict, say=print, leave=os._exit, ba
     return stop
 
 
-def check(cuda, make_work, min_free_gb: float, say=print, progress=None) -> int:
+def expected_cards(kind: str, environ=None) -> int:
+    """How many cards this job was given, 0 when that cannot be told. The job's own list of cards
+    counts first (ZE_AFFINITY_MASK for Intel GPUs, where 0.0 and 0.1 are two halves of card 0;
+    CUDA_VISIBLE_DEVICES for NVIDIA): whoever narrows it to look at one card means one card.
+    Otherwise the number Slurm gave the job on this node."""
+    env = os.environ if environ is None else environ
+    intel = kind == "xpu"
+    listed = env.get("ZE_AFFINITY_MASK" if intel else "CUDA_VISIBLE_DEVICES")
+    if listed is not None:
+        cards = {(c.strip().split(".")[0] if intel else c.strip()) for c in str(listed).split(",")}
+        cards -= {"", "-1", "NoDevFiles"}
+        if cards:
+            return len(cards)
+    n = str(env.get("SLURM_GPUS_ON_NODE", "")).strip()
+    return int(n) if n.isdigit() else 0
+
+
+def check(cuda, make_work, min_free_gb: float, say=print, progress=None, expect: int = 0) -> int:
     """`cuda` is torch.cuda, torch.xpu or a stand-in; `make_work(i)` runs a small computation on
-    card i and returns a number; `progress["card"]` is kept at the card being checked. Returns the
-    exit code."""
+    card i and returns a number; `progress["card"]` is kept at the card being checked; `expect` is
+    the number of cards the job was given (0: not known, nothing to compare). Returns the exit
+    code."""
     if not cuda.is_available():
         say("[preflight] no GPU is visible to this job")
         return 1
     n = cuda.device_count()
     if n < 1:
         say("[preflight] no GPU is visible to this job")
+        return 1
+    if expect and n < expect:
+        say(f"[preflight] FAILED: this job was given {expect} cards and only {n} can be seen: "
+            f"a card of this node is not usable")
         return 1
     for i in range(n):
         if progress is not None:
@@ -93,8 +119,9 @@ def pick_backend(torch):
     return "cuda", torch.cuda
 
 
-def run(torch, min_free_gb: float, timeout: float) -> int:
-    """The check on this machine's cards, with its time limit. Returns the exit code."""
+def run(torch, min_free_gb: float, timeout: float, expect=None) -> int:
+    """The check on this machine's cards, with its time limit. `expect` is the number of cards the
+    job was given; None reads it from the job's environment. Returns the exit code."""
     def say(s: str) -> None:
         print(s, flush=True)
 
@@ -108,7 +135,8 @@ def run(torch, min_free_gb: float, timeout: float) -> int:
             y = (x @ x.t()).float().diagonal().sum().item()      # a sum of squares: positive and finite on a healthy card
             return y if y > 0 else float("nan")
 
-        return check(mod, work, min_free_gb, say=say, progress=progress)
+        want = expected_cards(kind) if expect is None else expect
+        return check(mod, work, min_free_gb, say=say, progress=progress, expect=want)
     finally:
         stop()
 
@@ -118,6 +146,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-free-gb", type=float, default=8.0, help="free memory every card must have")
     ap.add_argument("--timeout", type=float, default=120.0,
                     help="seconds the whole check may take before it fails (0: no limit)")
+    ap.add_argument("--expect", type=int, default=None,
+                    help="cards this job was given: fewer visible is a failure "
+                         "(default: from the job's environment; 0: do not compare)")
     return ap
 
 
@@ -128,7 +159,7 @@ def main(argv=None) -> int:
     except Exception as e:
         print(f"[preflight] cannot import torch: {type(e).__name__}: {e}", flush=True)
         return 1
-    return run(torch, args.min_free_gb, args.timeout)
+    return run(torch, args.min_free_gb, args.timeout, args.expect)
 
 
 if __name__ == "__main__":
