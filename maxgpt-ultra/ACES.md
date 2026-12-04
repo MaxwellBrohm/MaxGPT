@@ -14,9 +14,9 @@ The H100 links stay queued; the run goes to whichever job can train it best (5.4
 **4 Dec, afternoon.** Measured where a step's time goes on eight Intel cards: the exchange of the
 gradient takes 4.6 of 16.4 seconds, because the cards have no link to each other and everything
 goes through host memory (`docs/aces_field_notes.md`, section 11). One DDP bucket for the whole
-gradient is 6.6% faster. It was put into `configs/ultra_pvc.yaml` and taken out again the same
-afternoon, before any link used it, until an exchange of one 4.2 GB piece is proven exact
-(the two-node test of 4 Dec got a wrong value from a piece that size; field notes, section 11).
+gradient is 6.6% faster. It was put into `configs/ultra_pvc.yaml`, taken out again the same
+afternoon before any link used it (the two-node test of 4 Dec got a wrong value from a piece
+that size), and put back once the exchange of one 4.2 GB piece was proven exact on one node.
 A test with a oneCCL setting that lets the cards read each other's memory cost node ac024 one of
 its cards: reported to the help desk, the setting is not to be used, new links keep off ac024, and
 the card check now fails a node that shows fewer cards than the job was given.
@@ -29,8 +29,9 @@ be given are set in the cluster's `slurm/env.sh` from now on (5.4): two links th
 themselves again that afternoon had lost ac024 from their lists.
 **4 Dec, 15:30 CST.** The exchange of the gradient is now proven exact, value for value, on an
 eight-card and on a four-card node, in one piece and in 25 MB pieces (`scripts/exchange_check.py`;
-field notes, section 11). The one-piece setting stays off until the two-card nodes are checked as
-well. A second eight-card node, ac068, has a card that cannot be reached (not from our jobs): it
+field notes, section 11), and at 15:30 on a two-card node as well: the one-piece setting is back
+in `configs/ultra_pvc.yaml` (6.6% faster on eight cards; a link uses it from its next start; it
+is not for a group that spans nodes). A second eight-card node, ac068, has a card that cannot be reached (not from our jobs): it
 is on the list in `slurm/env.sh` with ac024 and ac089, which leaves ac028 and ac032 for an
 eight-card link. Two whole four-card nodes as one group of eight are being measured (their cards
 exchange a gradient about fifty times faster than an eight-card node's).

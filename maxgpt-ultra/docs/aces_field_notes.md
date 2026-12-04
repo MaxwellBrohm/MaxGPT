@@ -434,11 +434,12 @@ out of memory), through the real trainer, tokens per second:
 - With one DDP bucket for the whole gradient (`ddp_bucket_mb: whole` in the config) a micro-step
   takes 0.63 seconds and the step 15.4: 68,100 tokens per second against 63,900, measured twice.
   PyTorch's 25 MB buckets and every size up to 1,000 MB are the slow case. Not measured on two or
-  four cards. The setting was put into `configs/ultra_pvc.yaml` on 4 Dec and taken out again the
-  same afternoon, before any link had used it: one piece is 4.2 GB, and what vouched for the
-  exchange of a piece that size was three sampled values per card and "the same loss at step 6".
-  At step 6 the learning rate is a few millionths, so that loss would have been the same with
-  half the gradient missing. See "Two nodes" below for what made this worth a second look.
+  four cards. The setting was put into `configs/ultra_pvc.yaml` on 4 Dec, taken out again the
+  same afternoon before any link had used it, and put back half an hour later with a real proof.
+  What had vouched for the exchange of one 4.2 GB piece was three sampled values per card and
+  "the same loss at step 6". At step 6 the learning rate is a few millionths, so that loss would
+  have been the same with half the gradient missing. "Two nodes" below is what made this worth a
+  second look, and "Is the exchange exact?" is the proof.
 - What did not change the speed: `CCL_YIELD`, `CCL_SPIN_COUNT`, `CCL_WORKER_OFFLOAD` and more
   cores than the table says.
 - An evaluation (655,360 tokens in fp32 on the first card) takes about a minute and a half, and
@@ -522,6 +523,7 @@ for the card, and two seconds later.
 |---|---|---|---|
 | eight cards (ac032) | every value right on all 8 processes, 3 passes; the call returns after 4.7 to 4.9 s | every value right, 3 passes; 4.6 to 5.3 s | every value right, 2 passes each |
 | four cards (ac081) | every value right on all 4, 3 passes; the call returns at once (0.00 s) | every value right, 3 passes | every value right, 2 passes each |
+| two cards (ac097) | every value right on both, 3 passes; the call returns at once | every value right, 3 passes | every value right, 2 passes each |
 
 - The check was shown to see what it is there for, on the eight-card node at full size: with one
   process's buffer corrupted on purpose in its last thousandth (values 1,092,341,509 to
@@ -530,8 +532,10 @@ for the card, and two seconds later.
 - On a four-card node the call returns before the cards have finished, and what is read from the
   buffer right afterwards is still right: the reading waits for the exchange. So the 0.085
   seconds of the two-node test (call plus two values read) is the cost of the exchange there.
-- This is the proof the one-piece setting lacked. Two-card nodes are not checked yet (the job is
-  queued), and across nodes nothing is proven.
+- This is the proof the one-piece setting lacked, and with it the setting went back into
+  `configs/ultra_pvc.yaml` at 15:40 CST the same day. It holds for one node of each kind. Across
+  nodes nothing is proven, and one piece of this size is known to come back wrong there: a group
+  that spans nodes must not use the setting.
 - What did not work in getting here. The first control at full size on a four-card node proved
   nothing: its job had been sent out with an empty node list (the submit script took the list
   from `sinfo`, and `sinfo` returned nothing at that moment; `sbatch --exclude=,ac089,ac024` is

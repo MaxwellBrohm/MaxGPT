@@ -7,9 +7,8 @@ train:
   micro_batch: 4              # 8 runs out of memory at 48 GB (measured 3 Dec 2026); 4 peaks at 26 GB compiled
   grad_accum: 128             # TOTAL across the cards: 4 x 128 x 2048 = 1,048,576 tokens per step, as on the H100s
   compile_modes: [default]    # 13,300 tokens/s per card against 7,200 uncompiled; the autotuned mode is tried on CUDA only
-  # ddp_bucket_mb: whole      # OFF since 4 Dec 2026, 15:10 CST, until the one-piece exchange is proven exact on every
-                              # kind of node. It is 6.6% faster on eight cards (68,100 tokens/s against 63,900 with
-                              # PyTorch's 25 MB pieces), but the same day an all-reduce of that size (above 4 GiB) across
-                              # two nodes came back wrong at its far end, and the proof this setting had was three
-                              # sampled values and a loss at step 6 that no gradient error could have moved
-                              # (docs/aces_field_notes.md, section 11).
+  ddp_bucket_mb: whole        # the gradient goes to the other cards as one piece of 4,171 MB: 68,100 tokens/s on eight
+                              # cards against 63,900 with PyTorch's 25 MB pieces (4 Dec 2026; not timed on two or four
+                              # cards). Proven exact on ONE node of each kind, value for value (scripts/exchange_check.py
+                              # on eight, four and two cards, 4 Dec). NOT for a group that spans nodes: there an
+                              # all-reduce above 4 GiB came back wrong at its far end (docs/aces_field_notes.md, 11).
