@@ -1,0 +1,9 @@
+# MaxGPT-Ultra on Intel Data Center GPU Max 1100 cards (48 GB each): the "pvc" partition of TAMU ACES.
+# The same run as ultra_h100.yaml, and a run may move between the two kinds of card from one job to
+# the next: same model, schedule, data order and tokens per step. Only the dealing differs: a 48 GB
+# card holds micro-batches of 4, so a step is 128 of them instead of 64 of 8.
+extends: ultra_h100.yaml
+train:
+  micro_batch: 4              # 8 runs out of memory at 48 GB (measured 3 Dec 2026); 4 peaks at 26 GB compiled
+  grad_accum: 128             # TOTAL across the cards: 4 x 128 x 2048 = 1,048,576 tokens per step, as on the H100s
+  compile_modes: [default]    # 13,300 tokens/s per card against 7,200 uncompiled; the autotuned mode is tried on CUDA only

@@ -57,7 +57,9 @@ def main() -> None:
                          "(re)start when the last scored one is older than N steps")
     args = ap.parse_args()
 
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = args.device or ("cuda" if torch.cuda.is_available()
+                             else "xpu" if getattr(torch, "xpu", None) is not None and torch.xpu.is_available()
+                             else "cpu")
     dinfo = D.init_distributed(device)    # multi-GPU when launched by torchrun; else a no-op
     raw = load_yaml(args.config)
     mcfg = ModelConfig.from_yaml(args.config)

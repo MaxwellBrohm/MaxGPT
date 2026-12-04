@@ -66,14 +66,28 @@ def _driver_major() -> int:
         return 0
 
 
-def cuda_alloc_conf() -> None:
+def on_intel_gpus(environ=None) -> bool:
+    """True when this process has been given Intel GPUs (Level Zero devices) rather than NVIDIA
+    cards: the scheduler, or the user, names them in ZE_AFFINITY_MASK or ONEAPI_DEVICE_SELECTOR."""
+    env = os.environ if environ is None else environ
+    return bool(env.get("ZE_AFFINITY_MASK") or env.get("ONEAPI_DEVICE_SELECTOR"))
+
+
+def cuda_alloc_conf(environ=None, driver_major=None) -> None:
     """Enable PyTorch's expandable-segments allocator (less fragmentation, so a bigger micro_batch
     fits) on drivers that support it well. On old drivers (< 525) it reports a near-OOM as
     "CUDA driver error: invalid argument" and can corrupt the allocator after a failed kernel
     launch (seen on the Lambda box), so there we keep the default allocator. Never overrides an
-    explicit PYTORCH_CUDA_ALLOC_CONF."""
-    if "PYTORCH_CUDA_ALLOC_CONF" in os.environ:
+    explicit PYTORCH_CUDA_ALLOC_CONF.
+
+    Left alone on Intel GPUs. PyTorch's build for them reads the same variable, and with expandable
+    segments its tensors are no longer plain device allocations: the multi-card library (oneCCL)
+    then takes a tensor on the card for host memory and the first collective dies with a
+    segmentation fault ("invalid permissions for mapped object"; measured 3 Dec 2026 on Data
+    Center GPU Max 1100 cards, torch 2.15.0+xpu, oneCCL 2022.1.2)."""
+    env = os.environ if environ is None else environ
+    if "PYTORCH_CUDA_ALLOC_CONF" in env or on_intel_gpus(env):
         return
-    major = _driver_major()
+    major = _driver_major() if driver_major is None else driver_major
     if major == 0 or major >= 525:
-        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"

@@ -338,7 +338,7 @@ QR="$PWD/slurm/aces/queue_run.sh"
 cat > "$T/bin/sbatch" <<'SB'
 #!/bin/bash
 echo "${MAXGPT_GPUS:-unset}|${MAXGPT_PAUSE_AT_STEP:-unset}| $* " >> "$SB_LOG"
-echo "job=${SLURM_JOB_ID:-unset} mem=${SLURM_MEM_PER_NODE:-unset} sb=${SBATCH_TIMELIMIT:-unset} tmp=${TMPDIR:-unset} cuda=${CUDA_VISIBLE_DEVICES:-unset} begin=${MAXGPT_BEGIN:-unset} ifnone=${MAXGPT_IF_NONE:-unset} time=${MAXGPT_TIME:-unset} run=${MAXGPT_RUN:-unset} pause=${MAXGPT_PAUSE_AT_STEP:-unset} requeue=[${MAXGPT_REQUEUE-unset}]" >> "$SB_LOG.env"
+echo "job=${SLURM_JOB_ID:-unset} mem=${SLURM_MEM_PER_NODE:-unset} sb=${SBATCH_TIMELIMIT:-unset} tmp=${TMPDIR:-unset} cuda=${CUDA_VISIBLE_DEVICES:-unset} card=${MAXGPT_CARD_TAG:-unset}/${MAXGPT_GPU_WEIGHT:-unset}/${MAXGPT_CONFIG:-unset} begin=${MAXGPT_BEGIN:-unset} ifnone=${MAXGPT_IF_NONE:-unset} time=${MAXGPT_TIME:-unset} run=${MAXGPT_RUN:-unset} pause=${MAXGPT_PAUSE_AT_STEP:-unset} requeue=[${MAXGPT_REQUEUE-unset}]" >> "$SB_LOG.env"
 echo "9001;aces"
 SB
 chmod +x "$T/bin/sbatch"
@@ -482,7 +482,7 @@ echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing a
 [ "$(cat "$T/sc.log" 2>/dev/null)" = "update JobId=777 StartTime=now+6hours" ] || fail "queue_run if-none: the waiting link's start should be moved: '$(cat "$T/sc.log" 2>&1)'"
 sbhas "2|unset| --parsable -A acct9 -J maxgpt-ultra-g2 --gres=gpu:h100:2 --cpus-per-task=4 --mem=96G -t 2-00:00:00 --signal=B:USR1@900 --begin=now+6hours slurm/aces/pretrain.sbatch "
 echo "$out" | grep -q "queued a 2-GPU link: job 9001 (maxgpt-ultra-g2, limit 2-00:00:00, 4 cores, not before now+6hours)" || fail "queue_run begin: $out"
-[ "$(cat "$T/sb.log.env")" = "job=unset mem=unset sb=unset tmp=unset cuda=unset begin=unset ifnone=unset time=unset run=runs/x pause=unset requeue=[bash slurm/aces/queue_run.sh --no-pause -A acct9]" ] || fail "queue_run: the new job must not inherit the calling job's own facts, and must keep the run's settings: $(cat "$T/sb.log.env")"
+[ "$(cat "$T/sb.log.env")" = "job=unset mem=unset sb=unset tmp=unset cuda=unset card=unset/unset/unset begin=unset ifnone=unset time=unset run=runs/x pause=unset requeue=[bash slurm/aces/queue_run.sh --no-pause -A acct9]" ] || fail "queue_run: the new job must not inherit the calling job's own facts, and must keep the run's settings: $(cat "$T/sb.log.env")"
 rm -f "$T/sb.log" "$T/sb.log.env" "$T/sc.log"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_IF_NONE=1 bash "$QR" --no-pause -A acct9 1)"
 [ ! -e "$T/sc.log" ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing another$" || fail "queue_run if-none without a begin time must change nothing: $out '$(cat "$T/sc.log" 2>&1)'"
@@ -528,7 +528,7 @@ echo "[25] a job that knows its time limit signs the lock with it, and the run g
 mkdir -p "$T/r25a"; t0=$(date +%s); bg r25a MAXGPT_RUN=r25a MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=1000; A=$BG
 until_true '[ -f "$T/r25a/LAUNCHED" ]' || fail "r25a: never started"
 set -- $(owner r25a)
-[ "$#" -eq 6 ] && [ "$1 $2 $3" = "pid $A 1" ] && [ "$6" -ge $((t0 + 1000)) ] && [ "$6" -le $((t0 + 1015)) ] || fail "r25a: the lock line should end with the job's deadline ($t0 + 1000): '$(owner r25a)'"
+[ "$#" -eq 7 ] && [ "$1 $2 $3 $7" = "pid $A 1 100" ] && [ "$6" -ge $((t0 + 1000)) ] && [ "$6" -le $((t0 + 1015)) ] || fail "r25a: the lock line should carry the job's deadline ($t0 + 1000) and the worth of its GPUs (100): '$(owner r25a)'"
 bg r25a2 MAXGPT_RUN=r25a MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=50000; B=$BG      # same size, far more time: it takes over
 wait "$A"; rc=$?
 [ $rc -eq 0 ] && grep -q "handing the run to pid $B 1 " "$T/r25a.log" || fail "r25a: the link with little time left should hand over: rc=$rc $(cat "$T/r25a.log") $(cat "$T/r25a2.log")"
@@ -545,7 +545,7 @@ wait "$A"; wait "$B"
 # under Slurm the deadline is the one the scheduler gave the job
 mkdir -p "$T/r25h"
 sl r25h MAXGPT_RUN=r25h SLURM_JOB_ID=225 CUDA_VISIBLE_DEVICES=0 SLURM_JOB_START_TIME=1999990000 SLURM_JOB_END_TIME=1999999999 FAKE_MODE=finish
-set -- $(cat "$T/r25h/OWNER_SEEN" 2>/dev/null); [ "$#" -eq 6 ] && [ "$1 $2 $3 $6" = "slurm 225 1 1999999999" ] || fail "r25h: under Slurm the deadline is SLURM_JOB_END_TIME: '$(cat "$T/r25h/OWNER_SEEN" 2>&1)' $(cat "$T/r25h.log")"
+set -- $(cat "$T/r25h/OWNER_SEEN" 2>/dev/null); [ "$#" -eq 7 ] && [ "$1 $2 $3 $6 $7" = "slurm 225 1 1999999999 100" ] || fail "r25h: under Slurm the deadline is SLURM_JOB_END_TIME: '$(cat "$T/r25h/OWNER_SEEN" 2>&1)' $(cat "$T/r25h.log")"
 # same size and about the same time left: the newcomer leaves, and asks for a look when a link like it would be of use
 mkdir -p "$T/r25b"; bg r25b MAXGPT_RUN=r25b MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=36000; A=$BG
 until_true '[ -f "$T/r25b/LAUNCHED" ]' || fail "r25b: never started"
@@ -855,6 +855,197 @@ A=$!
 until_true '[ -f "$T/sb.log" ]' || fail "r30: nothing was queued at the start: $(cat "$T/r30.log")"
 sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1-60m --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 1:00:00 --signal=B:USR1@360 --begin=now+20minutes slurm/aces/pretrain.sbatch "
 touch "$T/r30/STOP"; wait "$A"
+
+echo "[31] cards of unequal speed: each job's GPUs count for what they are worth, and each kind of card keeps its own notes"
+# eight slow cards (31 hundredths each, 2.48 in all) take over from one full-speed card with the same time left
+mkdir -p "$T/r31a"; bg r31a MAXGPT_RUN=r31a MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=10000; A=$BG
+until_true '[ -f "$T/r31a/LAUNCHED" ]' || fail "r31a: never started"
+bg r31a2 MAXGPT_RUN=r31a MAXGPT_GPUS=8 MAXGPT_GPU_WEIGHT=31 MAXGPT_CARD_TAG=p FAKE_MODE=train FAKE_STEP=3 MAXGPT_LIMIT_S=10000; B=$BG
+wait "$A"; rc=$?
+[ $rc -eq 0 ] || fail "r31a: one full-speed card should hand over to eight cards worth 2.48: rc=$rc $(cat "$T/r31a2.log")"
+until_true '[ "$(launches r31a)" = 2 ] && [ -f "$T/r31a/RAN.p8" ]' || fail "r31a2: never trained, or left no RAN.p8: $(ls "$T/r31a") $(cat "$T/r31a2.log")"
+set -- $(owner r31a); [ "$#" -eq 7 ] && [ "$3 $7" = "8 31" ] || fail "r31a2: the lock line should say 8 GPUs worth 31 each: '$(owner r31a)'"
+grep -q "this job has 8: asking it to checkpoint and hand over (it can still train for 16[67] GPU-minutes, this job for 41[23])" "$T/r31a2.log" || fail "r31a2: $(cat "$T/r31a2.log")"
+[ ! -e "$T/r31a/RAN.g8" ] || fail "r31a2: the note must carry this kind of card's letter, not g"
+# four full-speed cards take over from those eight; two more slow cards would not
+fg r31a3 MAXGPT_RUN=r31a MAXGPT_GPUS=2 MAXGPT_GPU_WEIGHT=31 MAXGPT_CARD_TAG=p FAKE_MODE=finish MAXGPT_LIMIT_S=30000 "$RQ" RQ_LOG="$T/r31a3.rq"; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r31a/STOP" ] && [ "$(launches r31a)" = 2 ] || fail "r31a3: two slow cards for three times as long are less than eight: rc=$rc $(cat "$T/r31a3.log")"
+bg r31a4 MAXGPT_RUN=r31a MAXGPT_GPUS=4 FAKE_MODE=finish MAXGPT_LIMIT_S=10000; C=$BG
+wait "$B"; wait "$C"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r31a/DONE" ] || fail "r31a4: four full-speed cards (4.0) should take over from eight slow ones (2.48): rc=$rc $(cat "$T/r31a4.log")"
+[ -f "$T/r31a/RAN.p8" ] && [ ! -e "$T/r31a/RAN.g8" ] || fail "r31a: at its end too, the note carries the kind of card's letter: $(ls "$T/r31a")"
+# and the other way round they do not: eight slow cards leave four full-speed ones alone
+mkdir -p "$T/r31b"; bg r31b MAXGPT_RUN=r31b MAXGPT_GPUS=4 FAKE_MODE=train MAXGPT_LIMIT_S=10000; A=$BG
+until_true '[ -f "$T/r31b/LAUNCHED" ]' || fail "r31b: never started"
+fg r31b2 MAXGPT_RUN=r31b MAXGPT_GPUS=8 MAXGPT_GPU_WEIGHT=31 MAXGPT_CARD_TAG=p FAKE_MODE=finish MAXGPT_LIMIT_S=10000; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r31b/STOP" ] && [ "$(launches r31b)" = 1 ] || fail "r31b2: rc=$rc $(cat "$T/r31b2.log")"
+# the same without deadlines: the job whose cards come to more wins
+fg r31b3 MAXGPT_RUN=r31b MAXGPT_GPUS=8 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r31b/STOP" ] || fail "r31b3: rc=$rc $(cat "$T/r31b3.log")"
+touch "$T/r31b/STOP"; wait "$A"
+mkdir -p "$T/r31c"; bg r31c MAXGPT_RUN=r31c MAXGPT_GPUS=2 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=train; A=$BG
+until_true '[ -f "$T/r31c/LAUNCHED" ]' || fail "r31c: never started"
+bg r31c2 MAXGPT_RUN=r31c MAXGPT_GPUS=1 FAKE_MODE=finish; B=$BG
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r31c/DONE" ] || fail "r31c2: one full-speed card (1.0) should take over from two slow ones (0.62): rc=$rc $(cat "$T/r31c2.log")"
+# the moment a slow link is of use again is worked out with the weights too
+mkdir -p "$T/r31d"; bg r31d MAXGPT_RUN=r31d MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=19440; A=$BG
+until_true '[ -f "$T/r31d/LAUNCHED" ]' || fail "r31d: never started"
+fg r31d2 MAXGPT_RUN=r31d MAXGPT_GPUS=1 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r31d.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r31d)" = "begin=now+200minutes|ifnone=1|args=1" ] || fail "r31d2: rc=$rc '$(rq r31d)' $(cat "$T/r31d2.log")"
+touch "$T/r31d/STOP"; wait "$A"
+# a worth that is not a number counts as 100
+mkdir -p "$T/r31e"; bg r31e MAXGPT_RUN=r31e MAXGPT_GPUS=1 MAXGPT_GPU_WEIGHT=fast FAKE_MODE=train; A=$BG
+until_true '[ -f "$T/r31e/LAUNCHED" ]' || fail "r31e: never started"
+set -- $(owner r31e); [ "${7:-}" = 100 ] || fail "r31e: '$(owner r31e)'"
+touch "$T/r31e/STOP"; wait "$A"
+# and so does one in a lock line (0, a word, or none at all): two slow cards (0.62) leave that card alone, four (1.24) ask it for the run
+for w in 0 fast ""; do
+    mkdir -p "$T/r31n/LOCK"; echo "pid $$ 1 somewhere 0 0 $w" > "$T/r31n/LOCK/owner"
+    fg r31n MAXGPT_RUN=r31n MAXGPT_GPUS=2 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish; rc=$?
+    [ $rc -eq 0 ] && [ ! -e "$T/r31n/STOP" ] && [ "$(launches r31n)" = 0 ] && grep -q "is training this run on 1 GPU(s); this job has 2: nothing to do" "$T/r31n.log" \
+        || fail "r31n: a worth of '$w' in the lock line is a full-speed card's: rc=$rc $(cat "$T/r31n.log")"
+    mkdir -p "$T/r31o/LOCK"; rm -f "$T/r31o/STOP" "$T/r31o/DONE"; echo "pid $$ 1 somewhere 0 0 $w" > "$T/r31o/LOCK/owner"
+    bg r31o MAXGPT_RUN=r31o MAXGPT_GPUS=4 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish; A=$BG
+    until_true '[ -e "$T/r31o/STOP" ]' || fail "r31o: four slow cards should ask a card whose worth is '$w' for the run: $(cat "$T/r31o.log")"
+    rm -rf "$T/r31o/LOCK"; wait "$A"; rc=$?
+    [ $rc -eq 0 ] && [ -f "$T/r31o/DONE" ] || fail "r31o: with a worth of '$w': rc=$rc $(cat "$T/r31o.log")"
+done
+# the notes of one kind of card say nothing about another: a trial is still due for four slow cards when RAN.g4 is there
+mkdir -p "$T/r31f"; : > "$T/r31f/RAN.g4"; bg r31f MAXGPT_RUN=r31f MAXGPT_GPUS=1 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=train; A=$BG
+until_true '[ -f "$T/r31f/LAUNCHED" ]' || fail "r31f: never started"
+fg r31f2 MAXGPT_RUN=r31f MAXGPT_GPUS=4 MAXGPT_GPU_WEIGHT=31 MAXGPT_CARD_TAG=p FAKE_MODE=finish MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=fail DRY_LOG="$T/r31f2.dry"; rc=$?
+[ $rc -eq 8 ] && [ -f "$T/r31f/TRIAL_FAILED.p4" ] && [ ! -e "$T/r31f/TRIAL_FAILED.g4" ] && [ -s "$T/r31f2.dry" ] || fail "r31f2: rc=$rc $(ls "$T/r31f") $(cat "$T/r31f2.log")"
+bg r31f3 MAXGPT_RUN=r31f MAXGPT_GPUS=4 MAXGPT_GPU_WEIGHT=31 MAXGPT_CARD_TAG=p FAKE_MODE=crash MAXGPT_DRYRUN_STEPS=2 FAKE_DRY=ok; B=$BG       # its trial passes, it takes over and gets nowhere
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 7 ] && [ -f "$T/r31f/NO_TAKEOVER.p4" ] && [ ! -e "$T/r31f/NO_TAKEOVER.g4" ] && [ ! -e "$T/r31f/TRIAL_FAILED.p4" ] || fail "r31f3: rc=$rc $(ls "$T/r31f") $(cat "$T/r31f3.log")"
+bg r31f4 MAXGPT_RUN=r31f MAXGPT_GPUS=1 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=train; A=$BG
+until_true '[ "$(launches r31f)" = 3 ]' || fail "r31f4: never started"
+fg r31f4b MAXGPT_RUN=r31f MAXGPT_GPUS=4 MAXGPT_GPU_WEIGHT=31 MAXGPT_CARD_TAG=p FAKE_MODE=finish; rc=$?       # the same kind and size may not ask again
+[ $rc -eq 0 ] && [ ! -e "$T/r31f/STOP" ] && [ "$(launches r31f)" = 3 ] && grep -q "nothing to do (NO_TAKEOVER.p4 is there" "$T/r31f4b.log" || fail "r31f4b: rc=$rc $(cat "$T/r31f4b.log")"
+bg r31f5 MAXGPT_RUN=r31f MAXGPT_GPUS=4 FAKE_MODE=finish; B=$BG       # full-speed cards are not held back by the slow kind's note
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r31f/DONE" ] || fail "r31f5: NO_TAKEOVER.p4 must not hold back a g4 job: rc=$rc $(cat "$T/r31f5.log")"
+# a full-speed link's next look at a run in the hands of slow cards is worked out with their worth
+mkdir -p "$T/r31j"; bg r31j MAXGPT_RUN=r31j MAXGPT_GPUS=8 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=train MAXGPT_LIMIT_S=6367; A=$BG
+until_true '[ -f "$T/r31j/LAUNCHED" ]' || fail "r31j: never started"
+fg r31j2 MAXGPT_RUN=r31j MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=3600 "$RQ" RQ_LOG="$T/r31j.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r31j)" = "begin=now+90minutes|ifnone=1|args=1" ] || fail "r31j2: rc=$rc '$(rq r31j)' $(cat "$T/r31j2.log")"
+touch "$T/r31j/STOP"; wait "$A"
+# a waiting job's cards count for what they are worth: four full-speed cards go ahead of eight slow ones that wait
+mkdir -p "$T/r31k"; bg r31k MAXGPT_RUN=r31k MAXGPT_GPUS=1 FAKE_MODE=stubborn FAKE_SECS=6; A=$BG
+until_true '[ -f "$T/r31k/LAUNCHED" ]' || fail "r31k: never started"
+bg r31k_w MAXGPT_RUN=r31k MAXGPT_GPUS=8 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_HANDOFF_WAIT=30; W=$BG
+until_true 'case "$(head -n 1 "$T/r31k/WAITING" 2>/dev/null)" in "pid '"$W"' "*) true;; *) false;; esac' || fail "r31k: the slow cards never asked: $(cat "$T/r31k_w.log")"
+bg r31k_n MAXGPT_RUN=r31k MAXGPT_GPUS=4 FAKE_MODE=train MAXGPT_HANDOFF_WAIT=30; N=$BG
+wait "$W"; rc=$?
+[ $rc -eq 0 ] && grep -q "pid $N (4 GPU(s)) is waiting to take over this run; this job has 8: nothing to do" "$T/r31k_w.log" || fail "r31k: eight slow cards should give way to four full-speed ones: rc=$rc $(cat "$T/r31k_w.log") $(cat "$T/r31k_n.log")"
+wait "$A"
+until_true '[ "$(launches r31k)" = 2 ]' || fail "r31k: the full-speed job never trained: $(cat "$T/r31k_n.log")"
+case "$(owner r31k)" in "pid $N 4 "*) ;; *) fail "r31k: '$(owner r31k)'";; esac
+touch "$T/r31k/STOP"; wait "$N"
+# a link that hands the run to slow cards asks for its next look by their worth
+mkdir -p "$T/r31l"; bg r31l MAXGPT_RUN=r31l MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=2 MAXGPT_LIMIT_S=2000 "$RQ" RQ_LOG="$T/r31l.rq"; A=$BG
+until_true '[ "$(rqn r31l)" = 1 ]' || fail "r31l: never started"
+bg r31l2 MAXGPT_RUN=r31l MAXGPT_GPUS=8 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_LIMIT_S=4043; B=$BG
+wait "$A"; wait "$B"
+[ "$(rq r31l | tail -n 1)" = "begin=now+60minutes|ifnone=1|args=1" ] && [ "$(rqn r31l)" = 2 ] || fail "r31l: '$(rq r31l)' $(cat "$T/r31l.log")"
+# and a slow link's own successor is parked as for any link of its kind: a third of the way through
+mkdir -p "$T/r31m"; fg r31m MAXGPT_RUN=r31m MAXGPT_GPUS=2 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r31m.rq"
+[ "$(rq r31m)" = "begin=now+200minutes|ifnone=1|args=2" ] || fail "r31m: '$(rq r31m)'"
+# under Slurm, cards that are not NVIDIA's are counted from the scheduler's own number
+mkdir -p "$T/r31g"
+( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq" PY_ARGS="$T/r31g/PYARGS" MAXGPT_ROOT="$T" $FAST MAXGPT_RUN=r31g SLURM_JOB_ID=231 SLURM_GPUS_ON_NODE=8 MAXGPT_GPUS=4 && bash "$SCRIPT" ) > "$T/r31g.log" 2>&1; rc=$?
+[ $rc -eq 0 ] && grep -q "MAXGPT_GPUS is 4 but this job was given 8 GPU(s): using 8" "$T/r31g.log" && grep -q -F -- " --nproc_per_node=8 scripts/train.py " "$T/r31g/PYARGS" || fail "r31g: rc=$rc $(cat "$T/r31g/PYARGS" 2>&1) $(cat "$T/r31g.log")"
+mkdir -p "$T/r31h"
+( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq" PY_ARGS="$T/r31h/PYARGS" MAXGPT_ROOT="$T" $FAST MAXGPT_RUN=r31h SLURM_JOB_ID=232 SLURM_GPUS_ON_NODE=8 CUDA_VISIBLE_DEVICES=0,1 && bash "$SCRIPT" ) > "$T/r31h.log" 2>&1
+grep -q -F -- " --nproc_per_node=2 scripts/train.py " "$T/r31h/PYARGS" || fail "r31h: with NVIDIA cards their own list counts: $(cat "$T/r31h/PYARGS" 2>&1)"
+for bad in 0 many ""; do
+    mkdir -p "$T/r31i"; rm -f "$T/r31i/DONE"
+    ( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq" PY_ARGS="$T/r31i/PYARGS" MAXGPT_ROOT="$T" $FAST MAXGPT_RUN=r31i SLURM_JOB_ID=233 "SLURM_GPUS_ON_NODE=$bad" MAXGPT_GPUS=2 && bash "$SCRIPT" ) > "$T/r31i.log" 2>&1
+    grep -q -F -- " --nproc_per_node=2 scripts/train.py " "$T/r31i/PYARGS" || fail "r31i: a count of '$bad' from the scheduler is no count: $(cat "$T/r31i/PYARGS" 2>&1) $(cat "$T/r31i.log")"
+done
+
+echo "[32] queue_run.sh --pvc: links on the Intel cards, told what they are, and kept on nodes whose cards they hold alone"
+rm -f "$T/sb.log" "$T/sb.log.env" "$T/sc.log"; mkdir -p "$T/sq5"
+cat > "$T/bin/sinfo" <<'SI'
+#!/bin/bash
+cat "$SQ_DIR/sinfo" 2>/dev/null
+SI
+chmod +x "$T/bin/sinfo"
+printf 'n1 gpu:pvc:8(S:0)\nn2 gpu:pvc:4\nn3 gpu:pvc:4(S:0-1)\nn4 gpu:pvc:2\nn5 (null)\nn6 gpu:pvc:6\nn3 gpu:pvc:4(S:0-1)\nn7 gpu:pvc:48\n' > "$T/sq5/sinfo"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 8 4@0:55:00 1)"; rc=$?
+[ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 3 ] || fail "pvc: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
+sbhas "8|19072| --parsable -A acct9 -J maxgpt-ultra-p8 -p pvc --gres=gpu:pvc:8 --cpus-per-task=16 --mem=224G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n2,n3,n4,n5,n6,n7 slurm/aces/pretrain.sbatch "
+sbhas "4|19072| --parsable -A acct9 -J maxgpt-ultra-p4-55m -p pvc --gres=gpu:pvc:4 --cpus-per-task=8 --mem=128G -t 0:55:00 --signal=B:USR1@330 --exclude=n1,n4,n5,n6,n7 slurm/aces/pretrain.sbatch "
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-p1 -p pvc --gres=gpu:pvc:1 --cpus-per-task=2 --mem=56G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+[ "$(grep -c "card=p/31/configs/ultra_pvc.yaml begin=unset ifnone=unset time=[^ ]* run=unset pause=19072 requeue=\[bash slurm/aces/queue_run.sh --pvc -A acct9\]$" "$T/sb.log.env")" = 3 ] || fail "pvc: each link must be told its config, the worth of a card, its letter, and how to queue its like: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_WEIGHT=28 MAXGPT_PVC_CONFIG=configs/other.yaml MAXGPT_MEM_G_PER_GPU=10 bash "$QR" --no-pause --pvc -A acct9 2)"
+sbhas "2|unset| --parsable -A acct9 -J maxgpt-ultra-p2 -p pvc --gres=gpu:pvc:2 --cpus-per-task=4 --mem=52G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n2,n3,n5,n6,n7 slurm/aces/pretrain.sbatch "
+grep -q "card=p/28/configs/other.yaml .* requeue=\[bash slurm/aces/queue_run.sh --no-pause --pvc -A acct9\]$" "$T/sb.log.env" || fail "pvc settings: $(cat "$T/sb.log.env")"
+# an H100 link asked for from inside an Intel-card link's environment is told nothing of that
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_CARD_TAG=p MAXGPT_GPU_WEIGHT=31 MAXGPT_CONFIG=configs/ultra_pvc.yaml bash "$QR" -A acct9 1)"
+sbhas "1|19072| --parsable -A acct9 -J maxgpt-ultra-g1 --gres=gpu:h100:1 --cpus-per-task=2 --mem=64G -t 2-00:00:00 --signal=B:USR1@900 slurm/aces/pretrain.sbatch "
+grep -q "card=unset/unset/unset " "$T/sb.log.env" || fail "pvc: an H100 link must not inherit an Intel-card link's settings: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env"                                    # but a config of the caller's own choosing is kept
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_CONFIG=configs/mine.yaml bash "$QR" -A acct9 1)"
+grep -q "card=unset/unset/configs/mine.yaml " "$T/sb.log.env" || fail "pvc: $(cat "$T/sb.log.env")"
+# --wake reaches the Intel-card links too; a waiting link of one kind of card says nothing about the other
+printf '701 maxgpt-ultra-p8\n702 maxgpt-ultra-p4-55m\n703 maxgpt-ultra-g1\n704 maxgpt-ultra-x8\n705 maxgpt-ultra-p\n' > "$T/sq5/pending"
+rm -f "$T/sc.log"
+PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" bash "$QR" -A acct9 --wake > /dev/null
+[ "$(cat "$T/sc.log")" = "update JobId=701 StartTime=now
+update JobId=702 StartTime=now
+update JobId=703 StartTime=now" ] || fail "pvc wake: '$(cat "$T/sc.log" 2>&1)'"
+rm -f "$T/sb.log" "$T/sb.log.env"; echo 801 > "$T/sq5/name_maxgpt-ultra-g8"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_IF_NONE=1 bash "$QR" --pvc -A acct9 8)"
+[ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] || fail "pvc if-none: a waiting H100 link is no reason to skip an Intel-card one: $out"
+# with a begin time the node list still comes before it, and an H100 link is never kept off any node
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_BEGIN=now+1hour bash "$QR" --pvc -A acct9 4)"
+sbhas "--signal=B:USR1@900 --exclude=n1,n4,n5,n6,n7 --begin=now+1hour slurm/aces/pretrain.sbatch "
+rm -f "$T/sb.log" "$T/sb.log.env"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" -A acct9 4)"
+grep -q -- "--exclude" "$T/sb.log" && fail "pvc: an H100 link must not be kept off nodes: $(cat "$T/sb.log")"
+# no node with that many cards (or no answer from sinfo): a link of several cards is not queued; a one-card link is
+rm -f "$T/sb.log" "$T/sb.log.env"; printf 'n1 gpu:pvc:8(S:0)\nn4 gpu:pvc:2\nn8 gpu:pvc:14\nn9 gpu:pvc:40\n' > "$T/sq5/sinfo"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 4)"; rc=$?
+[ $rc -eq 1 ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "no node with exactly 4 Intel cards" || fail "pvc: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
+rm -f "$T/sq5/sinfo"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 8)"; rc=$?
+[ $rc -eq 1 ] && [ ! -e "$T/sb.log" ] || fail "pvc: without a node list a link of several cards must not be queued: rc=$rc $out"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 1)"; rc=$?
+[ $rc -eq 0 ] && grep -q -- "-J maxgpt-ultra-p1 -p pvc --gres=gpu:pvc:1 " "$T/sb.log" && ! grep -q -- "--exclude" "$T/sb.log" || fail "pvc: a one-card link needs no node list: rc=$rc $out"
+
+echo "[33] the ACES settings file: each kind of card gets its own PyTorch, compile cache, check and config, whatever the submitting shell had exported"
+E="$PWD/slurm/aces/env.example.sh"
+mkdir -p "$T/scr/maxgpt-venv/bin" "$T/scr/maxgpt-venv-xpu/bin"
+echo 'VENV_SEEN="${VENV_SEEN:-}h100"' > "$T/scr/maxgpt-venv/bin/activate"; echo 'VENV_SEEN="${VENV_SEEN:-}xpu"' > "$T/scr/maxgpt-venv-xpu/bin/activate"
+# settings VAR=value...: what a job that starts with those variables ends up with after sourcing the file
+settings() {
+    ( for v in $(env | sed -n 's/^\(MAXGPT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+      unset SLURM_JOB_PARTITION SLURM_JOB_ID CUDA_VISIBLE_DEVICES TORCHINDUCTOR_CACHE_DIR VENV_SEEN
+      module() { echo "$*" >> "$T/modules.log"; }
+      export SCRATCH="$T/scr"; [ $# -gt 0 ] && export "$@"
+      cd "$T" && source "$E" > /dev/null 2>&1
+      echo "${VENV_SEEN:-none}|$MAXGPT_PREFLIGHT|${TORCHINDUCTOR_CACHE_DIR#"$T/scr/"}|$MAXGPT_CONFIG|$MAXGPT_CORES_PER_GPU" )
+}
+H="h100|python scripts/gpu_preflight.py --min-free-gb 60|maxgpt-inductor-cache|configs/ultra_h100.yaml|1"
+P="xpu|python scripts/gpu_preflight.py --min-free-gb 40|maxgpt-inductor-cache-xpu|configs/ultra_pvc.yaml|1"
+got="$(settings)"; [ "$got" = "$H" ] || fail "settings on a login node: '$got'"
+got="$(settings SLURM_JOB_PARTITION=gpu SLURM_JOB_ID=5)"; [ "$got" = "$H" ] || fail "settings in an H100 job: '$got'"
+got="$(settings SLURM_JOB_PARTITION=pvc SLURM_JOB_ID=5)"; [ "$got" = "$P" ] || fail "settings in an Intel-card job: '$got'"
+# a job inherits what its submitter exported: an Intel-card job sent off from a shell with the H100 settings, and the other way round
+got="$(settings SLURM_JOB_PARTITION=pvc SLURM_JOB_ID=5 "MAXGPT_PREFLIGHT=python scripts/gpu_preflight.py --min-free-gb 60" "TORCHINDUCTOR_CACHE_DIR=$T/scr/maxgpt-inductor-cache" MAXGPT_CONFIG=configs/ultra_pvc.yaml)"
+[ "$got" = "$P" ] || fail "settings in an Intel-card job submitted from an H100 one: '$got'"
+got="$(settings SLURM_JOB_PARTITION=gpu SLURM_JOB_ID=5 "MAXGPT_PREFLIGHT=python scripts/gpu_preflight.py --min-free-gb 40" "TORCHINDUCTOR_CACHE_DIR=$T/scr/maxgpt-inductor-cache-xpu")"
+[ "$got" = "$H" ] || fail "settings in an H100 job submitted from an Intel-card one: '$got'"
+# what the submitter chose on purpose is kept: a config, and the cores per card
+got="$(settings SLURM_JOB_PARTITION=pvc MAXGPT_CONFIG=configs/mine.yaml MAXGPT_CORES_PER_GPU=3)"
+[ "$got" = "xpu|python scripts/gpu_preflight.py --min-free-gb 40|maxgpt-inductor-cache-xpu|configs/mine.yaml|3" ] || fail "settings with choices of the submitter's own: '$got'"
+grep -q "^load GCCcore" "$T/modules.log" && [ "$(head -n 1 "$T/modules.log")" = purge ] || fail "settings: the modules must be loaded after a purge: $(cat "$T/modules.log")"
 
 rm -rf "$T"
 echo "ALL CHECKS PASSED"

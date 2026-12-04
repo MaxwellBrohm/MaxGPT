@@ -8,6 +8,19 @@
 # A link is asked for as <GPUs> (it gets the partition's two days) or as <GPUs>@<time limit>, the
 # limit written the way sbatch takes it (minutes, H:M:S, D-H:M:S).
 #
+#     MAXGPT_PAUSE_AT_STEP=19072 bash slurm/aces/queue_run.sh --pvc -A <account> 8 4
+#
+# --pvc asks for Intel Data Center GPU Max cards (the pvc partition) instead of H100s. They are
+# about a third as fast each (12,900 tokens per second through the trainer against 42,000,
+# measured 3 Dec 2026) and there are about a hundred of them. Such a link trains the same run
+# from configs/ultra_pvc.yaml, counts each card as 31 hundredths of an H100 when the links decide
+# who trains, and is named maxgpt-ultra-p<GPUs>. A link of several Intel cards has to hold every
+# Intel card of its node (their multi-card library, oneCCL, opens all of a node's cards and stops
+# when one belongs to another job), so it is kept off every node that does not have exactly that
+# many: 8 cards on an 8-card node, 4 on a 4-card node. A one-card link started within a minute
+# every time that night; a link that needs a whole node waited up to an hour and a half, because
+# other people's one-card jobs were spread over the nodes.
+#
 # Where the run stops has to be said, one way or the other: a run costs units for as long as it is
 # allowed to go on. A link queued here also queues its own successors (it is handed this command
 # as MAXGPT_REQUEUE, and its own limit as MAXGPT_TIME when that is not two days); --once queues
@@ -37,10 +50,11 @@
 #                             that link's own start is moved to it)
 #   --wake                    let every waiting link of this run start as soon as it can (no sizes needed)
 set -uo pipefail
-ACCOUNT=""; DRY=""; WAKE=""; NOPAUSE=""; ONCE=""
+ACCOUNT=""; DRY=""; WAKE=""; NOPAUSE=""; ONCE=""; PVC=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -A) ACCOUNT="${2:-}"; shift 2;;
+        --pvc) PVC=1; shift;;
         -n|--dry-run) DRY=1; shift;;
         --wake) WAKE=1; shift;;
         --no-pause) NOPAUSE=1; shift;;
@@ -50,19 +64,26 @@ while [ $# -gt 0 ]; do
 done
 ME="${USER:-$(id -un)}"
 if [ -n "$WAKE" ]; then
-    for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk '$2 ~ /^maxgpt-ultra-g[0-9]+(-[0-9]+m)?$/ {print $1}'); do
+    for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk '$2 ~ /^maxgpt-ultra-[gp][0-9]+(-[0-9]+m)?$/ {print $1}'); do
         if [ -n "$DRY" ]; then echo "would run: scontrol update JobId=$id StartTime=now"; continue; fi
         scontrol update JobId="$id" StartTime=now && echo "link $id may start as soon as it can"
     done
     [ $# -eq 0 ] && exit 0
 fi
 if [ -z "$ACCOUNT" ] || [ $# -eq 0 ]; then
-    echo "usage: [MAXGPT_PAUSE_AT_STEP=<step>] bash slurm/aces/queue_run.sh [-n] [--no-pause] [--once] [--wake] -A <account> <GPUs>[@<time limit>] ...   (GPUs: 1, 2, 4 or 8)"
+    echo "usage: [MAXGPT_PAUSE_AT_STEP=<step>] bash slurm/aces/queue_run.sh [-n] [--no-pause] [--once] [--wake] [--pvc] -A <account> <GPUs>[@<time limit>] ...   (GPUs: 1, 2, 4 or 8)"
     exit 2
 fi
 cd "$(dirname "$0")/../.." || exit 1
 CORES="${MAXGPT_CORES_PER_GPU:-2}"
 MEM="${MAXGPT_MEM_G_PER_GPU:-32}"
+# The kind of card: the letter in the job name, the partition and resource asked for, and what
+# the link is told about itself (its config, the worth of one card, the letter for its markers).
+LETTER=g; GRES="gpu:h100"; PART=(); CARD=()
+if [ -n "$PVC" ]; then
+    LETTER=p; GRES="gpu:pvc"; PART=(-p pvc); MEM="${MAXGPT_MEM_G_PER_GPU:-24}"
+    CARD=(MAXGPT_CONFIG="${MAXGPT_PVC_CONFIG:-configs/ultra_pvc.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-31}" MAXGPT_CARD_TAG=p)
+fi
 TWO_DAYS="2-00:00:00"; TWO_DAYS_S=172800
 
 # to_seconds LIMIT: a time limit as sbatch takes it (M, M:S, H:M:S, D-H, D-H:M, D-H:M:S) in seconds
@@ -98,13 +119,13 @@ if [ -z "$NOPAUSE" ] && [ -z "${MAXGPT_PAUSE_AT_STEP:-}" ]; then
     exit 2
 fi
 # What a link queued here uses to queue its successors: this script again, with the same choices.
-AGAIN="bash slurm/aces/queue_run.sh${NOPAUSE:+ --no-pause} -A $ACCOUNT"
+AGAIN="bash slurm/aces/queue_run.sh${NOPAUSE:+ --no-pause}${PVC:+ --pvc} -A $ACCOUNT"
 [ -n "$ONCE" ] && AGAIN=""
 for spec in "$@"; do
     g="${spec%%@*}"; t=""; case "$spec" in *@*) t="${spec#*@}";; esac
     t="${t:-${MAXGPT_TIME:-$TWO_DAYS}}"
     secs="$(to_seconds "$t")"
-    name="maxgpt-ultra-g$g"; [ "$secs" -eq "$TWO_DAYS_S" ] || name="$name-$((secs / 60))m"
+    name="maxgpt-ultra-$LETTER$g"; [ "$secs" -eq "$TWO_DAYS_S" ] || name="$name-$((secs / 60))m"
     # The job is told to stop this long before its limit: time for the step in hand and the last
     # checkpoint. A tenth of the limit, between 5 and 15 minutes.
     lead=$((secs / 10)); [ "$lead" -gt 900 ] && lead=900; [ "$lead" -lt 300 ] && lead=300
@@ -120,8 +141,17 @@ for spec in "$@"; do
             continue
         fi
     fi
-    cmd=(sbatch --parsable -A "$ACCOUNT" -J "$name" --gres="gpu:h100:$g"
+    cmd=(sbatch --parsable -A "$ACCOUNT" -J "$name" ${PART[@]+"${PART[@]}"} --gres="$GRES:$g"
          --cpus-per-task="$((g * CORES))" --mem="$((32 + g * MEM))G" -t "$t" --signal="B:USR1@$lead")
+    if [ -n "$PVC" ] && [ "$g" -gt 1 ]; then      # only nodes with exactly g Intel cards (see the top of this file)
+        nodes="$(sinfo -p pvc -h -N -o "%N %G" 2>/dev/null | sort -u)"
+        if ! echo "$nodes" | grep -q "gpu:pvc:$g\([^0-9]\|\$\)"; then
+            echo "no node with exactly $g Intel cards is listed by sinfo: not queueing a $g-card link (a job that shares its node's cards cannot start its trainer)"
+            exit 1
+        fi
+        other="$(echo "$nodes" | awk -v g="$g" '{n = 0; if (match($2, /gpu:pvc:[0-9]+/)) {s = substr($2, RSTART, RLENGTH); sub(/.*:/, "", s); n = s + 0} if (n != g) print $1}' | paste -sd, -)"
+        [ -n "$other" ] && cmd+=(--exclude="$other")
+    fi
     [ -n "${MAXGPT_BEGIN:-}" ] && cmd+=(--begin="$MAXGPT_BEGIN")
     cmd+=(slurm/aces/pretrain.sbatch)
     if [ -n "$DRY" ]; then
@@ -131,10 +161,12 @@ for spec in "$@"; do
     fi
     # Called from inside a job, the new job must not inherit that job's own facts (its id, its GPUs,
     # its temporary folder): every SLURM_ and SBATCH_ variable and the per-job ones are dropped.
-    drop=(-u MAXGPT_BEGIN -u MAXGPT_IF_NONE -u MAXGPT_TIME -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL -u ROCR_VISIBLE_DEVICES -u TMPDIR)
+    drop=(-u MAXGPT_BEGIN -u MAXGPT_IF_NONE -u MAXGPT_TIME -u MAXGPT_GPU_WEIGHT -u MAXGPT_CARD_TAG
+          -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL -u ROCR_VISIBLE_DEVICES -u ZE_AFFINITY_MASK -u TMPDIR)
+    [ -n "$PVC" ] || [ -z "${MAXGPT_CARD_TAG:-}" ] || drop+=(-u MAXGPT_CONFIG)   # asked for from an Intel-card link: its config is not ours
     for v in $(compgen -e); do case "$v" in SLURM_*|SBATCH_*) drop+=(-u "$v");; esac; done
     [ -n "$NOPAUSE" ] && drop+=(-u MAXGPT_PAUSE_AT_STEP)
-    keep=(MAXGPT_GPUS="$g" MAXGPT_REQUEUE="$AGAIN")
+    keep=(MAXGPT_GPUS="$g" MAXGPT_REQUEUE="$AGAIN" ${CARD[@]+"${CARD[@]}"})
     [ "$secs" -eq "$TWO_DAYS_S" ] || keep+=(MAXGPT_TIME="$t")      # so that its successors are of its own kind
     id="$(env "${drop[@]}" "${keep[@]}" "${cmd[@]}")" || { echo "sbatch failed for the $g-GPU link"; exit 1; }
     echo "queued a $g-GPU link: job ${id%%;*} ($name, limit $t, $((g * CORES)) cores${MAXGPT_BEGIN:+, not before $MAXGPT_BEGIN})"

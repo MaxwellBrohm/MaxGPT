@@ -146,7 +146,8 @@ def score_continuations(model, tokenizer, pairs, device: str = "cpu", batch_size
     order = sorted(range(len(items)), key=lambda j: len(items[j][1]))
     out: list = [None] * len(items)
     pad = getattr(tokenizer, "eos_id", 0)
-    use_amp = amp is not None and str(device).startswith("cuda")
+    use_amp = amp is not None and str(device).startswith(("cuda", "xpu"))
+    amp_kind = "xpu" if str(device).startswith("xpu") else "cuda"
     for b in range(0, len(order), batch_size):
         batch = [items[j] for j in order[b:b + batch_size]]
         T = max(len(it[1]) for it in batch)
@@ -154,7 +155,7 @@ def score_continuations(model, tokenizer, pairs, device: str = "cpu", batch_size
         for r, it in enumerate(batch):
             x[r, :len(it[1])] = torch.tensor(it[1], dtype=torch.long)
         x = x.to(device)
-        with torch.autocast(device_type="cuda", dtype=amp, enabled=use_amp):
+        with torch.autocast(device_type=amp_kind, dtype=amp, enabled=use_amp):
             logits, _ = model(x)
         for r, (i, ids, n_ctx, n_k, n_b) in enumerate(batch):
             if n_k == 0:
@@ -225,9 +226,9 @@ def run_suite(model, tokenizer, suite: dict[str, list[dict]], device: str = "cpu
     scripts/eval_compare.py pairs between two checkpoints); the in-run eval drops them to keep
     the metrics rows small."""
     amp = None
-    if str(device).startswith("cuda"):
+    if str(device).startswith(("cuda", "xpu")):
         from train.trainer import amp_dtype
-        amp = amp_dtype(precision, "cuda")           # it keys on the plain device kind
+        amp = amp_dtype(precision, "xpu" if str(device).startswith("xpu") else "cuda")   # it keys on the plain device kind
     # Score with the eager module: the trainer hands over its DDP-wrapped, torch.compile'd model,
     # and the suite's variable-length batches would recompile it shape by shape (minutes each).
     for attr in ("module", "_orig_mod", "module"):

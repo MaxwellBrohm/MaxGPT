@@ -47,6 +47,7 @@ def make_optimizer(model, lr, betas, weight_decay, use_8bit=False, kind="adamw",
               {"params": embs, "weight_decay": emb_wd},
               {"params": no_decay, "weight_decay": 0.0}]
     on_cuda = torch.cuda.is_available() and any(p.is_cuda for g in groups for p in g["params"])
+    on_xpu = any(p.device.type == "xpu" for g in groups for p in g["params"])
     if kind in ("muon", "normuon"):
         from .muon import Muon
         opts = dict(muon_opts or {})
@@ -57,6 +58,8 @@ def make_optimizer(model, lr, betas, weight_decay, use_8bit=False, kind="adamw",
         ns_dtype = None
         if on_cuda:
             ns_dtype = torch.bfloat16 if cuda_has_native_bf16() else torch.float16
+        elif on_xpu and xpu_has_bf16():
+            ns_dtype = torch.bfloat16
         return Muon(groups, lr=lr, weight_decay=weight_decay, betas=betas,
                     normalize=(kind == "normuon") or bool(opts.get("normalize", False)),
                     cautious=bool(opts.get("cautious_wd", False)), momentum=float(opts.get("momentum", 0.95)),
@@ -92,6 +95,17 @@ def cuda_has_native_bf16() -> bool:
         return major >= 8
 
 
+def xpu_has_bf16() -> bool:
+    """Intel GPUs: True when the card computes in bf16 (the Data Center GPU Max cards do)."""
+    xpu = getattr(torch, "xpu", None)
+    if xpu is None or not xpu.is_available():
+        return False
+    try:
+        return bool(xpu.is_bf16_supported())
+    except Exception:
+        return False
+
+
 def amp_dtype(precision: str | None, device: str):
     """Resolve the autocast dtype for this machine, or None for plain fp32.
 
@@ -99,9 +113,18 @@ def amp_dtype(precision: str | None, device: str):
     a warning on cards without bf16 (Turing / Volta), because bf16 matmuls do not exist there.
     fp16 needs dynamic loss scaling (see Trainer) since its exponent range is tiny; the master
     weights, optimizer state and gradient accumulation stay fp32 in every mode, so the model
-    quality is the same either way. CPU never autocasts.
+    quality is the same either way. CPU never autocasts. Intel GPUs ("xpu"): bf16 where the card
+    has it, and plain fp32 otherwise (fp16 only when asked for).
     """
     p = (precision or "auto").lower()
+    if device == "xpu":
+        if p == "fp32":
+            return None
+        if p == "fp16":
+            return torch.float16
+        if p in ("bf16", "auto"):
+            return torch.bfloat16 if xpu_has_bf16() else None
+        raise ValueError(f"unknown precision {precision!r} (use auto | bf16 | fp16 | fp32)")
     if device != "cuda" or p == "fp32":
         return None
     has_bf16 = cuda_has_native_bf16()
@@ -299,7 +322,8 @@ class Trainer:
         # loss re-runs a compiled subgraph inside backward and overwrites graph outputs the rest of the
         # backward still needs (torch raises "accessing tensor output of CUDAGraphs that has been overwritten")
         self._compile_modes = (list(tcfg.get("compile_modes", ["max-autotune-no-cudagraphs", "default"]))
-                               if bool(tcfg.get("compile", False)) and device == "cuda" else [])
+                               if bool(tcfg.get("compile", False)) and device in ("cuda", "xpu") else [])
+        self._amp_kind = "xpu" if device == "xpu" else "cuda"   # what torch.autocast is told the device is
         self.fwd = self._make_fwd()
         self.step = 0
         self._last_save = time.time()
@@ -343,6 +367,8 @@ class Trainer:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        elif getattr(torch, "xpu", None) is not None and torch.xpu.is_available():
+            torch.xpu.empty_cache()
 
     def request_stop(self) -> None:
         self._stop = True
@@ -361,7 +387,7 @@ class Trainer:
         if os.environ.get("MAXGPT_TEST_SLOW_RANK") == str(self.rank):      # test hook: pretend this card is slow
             time.sleep(float(os.environ.get("MAXGPT_TEST_SLOW_SECS", "0.05")))
         x, y = self.data.next_batch(self.micro_batch, self.device)
-        ctx = (torch.autocast(device_type="cuda", dtype=self.amp_dtype)
+        ctx = (torch.autocast(device_type=self._amp_kind, dtype=self.amp_dtype)
                if self.use_amp else nullcontext())
         # DDP: skip the gradient all-reduce on every micro-step but the last one of the step
         nosync = self.net.no_sync() if (not sync and hasattr(self.net, "no_sync")) else nullcontext()
@@ -402,7 +428,7 @@ class Trainer:
         unequal micro-step shares in lockstep); the batch is rewound and used again for real."""
         state = self.data.state_dict()
         x, y = self.data.next_batch(self.micro_batch, self.device)
-        ctx = (torch.autocast(device_type="cuda", dtype=self.amp_dtype) if self.use_amp else nullcontext())
+        ctx = (torch.autocast(device_type=self._amp_kind, dtype=self.amp_dtype) if self.use_amp else nullcontext())
         with ctx:
             _, loss = self.fwd(x, y, z_loss_weight=self.z_loss)
         (loss * 0.0).backward()
@@ -422,14 +448,19 @@ class Trainer:
             # accumulate on-device (detached); one GPU->CPU sync per step instead of per micro-step
             loss_sum = loss if loss_sum is None else loss_sum + loss
             if i == self.grad_accum - 2:                        # time the no_sync micro-steps only (no all-reduce wait)
-                if self.device == "cuda":
-                    torch.cuda.synchronize()
+                self._sync_device()
                 self._micro_time, self._micro_n = time.time() - t0, self.grad_accum - 1
         if self.grad_accum == 1:                                # a single micro-step: time the whole thing
-            if self.device == "cuda":
-                torch.cuda.synchronize()
+            self._sync_device()
             self._micro_time, self._micro_n = time.time() - t0, 1
         return loss_sum
+
+    def _sync_device(self) -> None:
+        """Wait for the card to finish what it was handed, so a wall-clock time means something."""
+        if self.device == "cuda":
+            torch.cuda.synchronize()
+        elif self.device == "xpu":
+            torch.xpu.synchronize()
 
     def _rebalance_shares(self) -> None:
         """Re-deal grad_accum across ranks in proportion to each rank's measured speed (all ranks
