@@ -324,6 +324,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | For three days the plan was "wait for an H100". The same cluster had a hundred idle GPUs of another make, listed by `sinfo` the whole time. | three days of training | When the wanted hardware does not come, list everything the cluster has (`sinfo -o "%P %G %D %t"`) and measure the model on it for ten minutes. |
 | A speed test of several cards had an evaluation inside its timing window, and its job script piped the trainer through `grep`, which held the output back. | an hour of wrong numbers | A speed test logs a row per step, evaluates outside the rows that count, and is read from the metrics file. |
 | Eight Intel cards were first tried with eight cores and ran at half speed; with a single test it would have read as "eight cards do not scale". | none (caught) | Vary one thing at a time: cores first, then library settings, then the model's own knobs. |
+| The rule "the run goes to the job that can give it the most GPU-time" let a slower job with a long limit take the run from a faster one near the faster one's end. With one kind of card that never mattered; with two kinds of unequal speed it would have cost hours at half speed every two days. | none (found by working the rule through by hand before it could happen) | When a rule gets a new kind of input, replay its cases with the new numbers. A rule about hand-overs needs speed in it, not only capacity. |
 | On one node the first card hung on every operation. The trainer sat in its first exchange between cards at 100% CPU and logged nothing; the check that runs before a take-over had no time limit and would have hung as well. | 40 minutes of a four-card test | Every check of a device has a time limit of its own (`scripts/gpu_preflight.py --timeout`), and names the device it was waiting for. |
 
 ## 9. What can be copied from this repository
@@ -332,7 +333,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 |---|---|
 | `slurm/aces/*.sbatch` | thin header scripts with the ACES resource lines; each `exec`s a generic script |
 | `slurm/aces/env.example.sh` | modules, proxy, environment, caches on scratch, the shared compile cache |
-| `slurm/pretrain_chain.sbatch` | a resumable training job: clean stop before the time limit, one trainer per run folder (lock), the run goes to the job that can train it for longer (GPUs times time left, so a two-day job takes over from a one-hour job and a four-card job from a one-card job), a check and a trial run before any take-over, a watchdog, a `HOLD` file, and links that queue their own successors |
+| `slurm/pretrain_chain.sbatch` | a resumable training job: clean stop before the time limit, one trainer per run folder (lock), the run goes to the job that can train it for longer without ever going to a slower one early (speed times time left: a two-day job takes over from a one-hour job of no more speed, a four-card job from a one-card job, and a slower job stays for a faster one's own end instead of asking), cards of unequal kinds counted by a worth per card, a check of the cards before any training start, a trial run before a take-over, a watchdog, a `HOLD` file, and links that queue their own successors |
 | `slurm/aces/queue_run.sh` | queue links of several sizes and lengths (`1@0:55:00 1 2 4`) with 2 cores per card, each kind under its own job name; refuses to queue a run with no stopping point |
 | `scripts/gpu_preflight.py` | one line per card (NVIDIA or Intel): free memory and a small computation, exit 1 at the first card that fails or after two minutes without an answer |
 | `scripts/ddp_probe.py` | does multi-card training work on this machine: collectives of several sizes and a small DDP backward, in under a minute |
@@ -340,7 +341,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | `configs/ultra_pvc.yaml`, `slurm/aces/queue_run.sh --pvc` | the same run on the Intel cards: half the micro-batch, twice the accumulation, links kept on whole nodes |
 | `slurm/proxy_ab.sbatch` | an array of short one-card experiments with the same watchdog and a time limit on scoring |
 | `slurm/data_build.sbatch` | a resumable CPU build that two copies can never run at once |
-| `scripts/test_slurm_chain.sh`, `scripts/test_slurm_proxy.sh` | how to test job scripts without a cluster: stand-ins for the trainer, `squeue`, `sbatch` and `scontrol` |
+| `scripts/test_slurm_chain.sh`, `scripts/test_slurm_proxy.sh`, `scripts/test_slurm_data.sh` | how to test job scripts without a cluster: stand-ins for the trainer, `python`, `squeue`, `sbatch`, `sinfo` and `scontrol` |
 | `ACES.md` | the Ultra runbook: budget, dates, the launch steps, the data stream check |
 
 ## 10. Notes for small-model work (Planck)

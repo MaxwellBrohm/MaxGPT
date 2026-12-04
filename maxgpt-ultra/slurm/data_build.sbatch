@@ -72,8 +72,13 @@ done
 
 # 3) The 100B-token pretraining shards (about 11 hours on 96 cores), with the SFT and DPO data.
 #    The first shard is the validation set; the training list is refreshed here once the build ends.
+#    The chat and preference data are built once: when both files are there this step leaves them
+#    alone (it would stream both sets again and write over the first build, and this job is
+#    resubmitted whenever the shard build is continued).
+POST=""
+[ -s "$DATA/sft.jsonl" ] && [ -s "$DATA/prefs.jsonl" ] && POST="--skip-posttrain"
 run python scripts/prepare_data.py --config "$CONFIG" --mix "$MIX" --shards-out "$DATA/shards" \
-    --metrics-out runs/data/metrics.jsonl
+    --metrics-out runs/data/metrics.jsonl $POST
 run python scripts/holdout_shard.py --shards "$DATA/shards" --train "$DATA/shards_train" --val "$DATA/shards_val_ultra" --val-first
 
 # 4) The decay-phase mix (8B tokens), continuing the code and Wikipedia streams after the rows the

@@ -119,6 +119,22 @@ rm -f "$T/r9a/PAUSED"; run r9a finish; rc=$?
 [ $rc -eq 0 ] && [ -f "$T/r9a/LAUNCHED" ] && [ -f "$T/r9a/DONE" ] || fail "with PAUSED deleted the run must continue: rc=$rc $(ls "$T/r9a")"
 mkdir -p "$T/r9b"; echo '{"step": 7}' > "$T/r9b/PAUSED"; run r9b crash; rc=$?
 [ $rc -eq 0 ] && [ ! -f "$T/r9b/LAUNCHED" ] || fail "PAUSED must be checked before the trainer starts: rc=$rc"
+# a file in the run folder moves the stopping point for every link that starts from then on, whatever step it was queued with
+mkdir -p "$T/r9c"; echo 55 > "$T/r9c/PAUSE_AT"; runwith r9c MAXGPT_PAUSE_AT_STEP=7
+has r9c "--pause-at-step 55"; lacks r9c "--pause-at-step 7"
+mkdir -p "$T/r9d"; printf '  60 \n# moved on 4 Dec\n' > "$T/r9d/PAUSE_AT"; run r9d finish     # also for a link queued without a step; only the first line counts
+has r9d "--pause-at-step 60"
+mkdir -p "$T/r9e"; echo none > "$T/r9e/PAUSE_AT"; runwith r9e MAXGPT_PAUSE_AT_STEP=7          # the word none: the run goes to its end
+lacks r9e "--pause-at-step"
+for bad in soon 12a -5 0 007 "5 5" ""; do                                                   # anything else is not obeyed, and the link says so
+    mkdir -p "$T/r9f"; rm -f "$T/r9f/DONE" "$T/r9f/ARGS"; printf '%s\n' "$bad" > "$T/r9f/PAUSE_AT"; runwith r9f MAXGPT_PAUSE_AT_STEP=7
+    has r9f "--pause-at-step 7"
+    grep -q -F "PAUSE_AT in r9f holds '$bad', which is neither a step nor the word none: keeping 7" "$T/r9f.log" || fail "r9f: a PAUSE_AT of '$bad' must be reported: $(cat "$T/r9f.log")"
+done
+mkdir -p "$T/r9g"; echo soon > "$T/r9g/PAUSE_AT"; run r9g finish
+lacks r9g "--pause-at-step"; grep -q "keeping no pause step" "$T/r9g.log" || fail "r9g: $(cat "$T/r9g.log")"
+mkdir -p "$T/r9h"; echo '{"step": 7}' > "$T/r9h/PAUSED"; echo 99 > "$T/r9h/PAUSE_AT"; run r9h finish; rc=$?    # the file moves the stop; the PAUSED marker still has to be deleted by hand
+[ $rc -eq 0 ] && [ ! -f "$T/r9h/LAUNCHED" ] && grep -q "put a later step (or the word none) in r9h/PAUSE_AT" "$T/r9h.log" || fail "r9h: rc=$rc $(cat "$T/r9h.log")"
 
 echo "[10] the ACES header script hands over to the same logic, and the time-limit signal still reaches it"
 REPO="$PWD"; WRAP="$PWD/slurm/aces/pretrain.sbatch"
@@ -567,12 +583,77 @@ fg r25f2 MAXGPT_RUN=r25f MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=600 "$RQ"
 fg r25f3 MAXGPT_RUN=r25f MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=600 MAXGPT_RENEW_GAIN=400 MAXGPT_HANDOFF_WAIT=20; rc=$?   # the least gain is a setting
 wait "$A"
 [ $rc -eq 0 ] && [ -f "$T/r25f/DONE" ] || fail "r25f3: with a least gain of 400 seconds the job should take over: rc=$rc $(cat "$T/r25f3.log")"
-# a smaller job with far more time takes over from a bigger one that is about to end
-mkdir -p "$T/r25c"; bg r25c MAXGPT_RUN=r25c MAXGPT_GPUS=4 FAKE_MODE=train MAXGPT_LIMIT_S=30; A=$BG
+# a smaller job with far more time does not stop a bigger one that is about to end: it stays, and has the run the moment that one has finished by itself
+mkdir -p "$T/r25c"; bg r25c MAXGPT_RUN=r25c MAXGPT_GPUS=4 FAKE_MODE=train FAKE_STEP=3 MAXGPT_LIMIT_S=30 "$RQ" RQ_LOG="$T/r25c.rq"; A=$BG
 until_true '[ -f "$T/r25c/LAUNCHED" ]' || fail "r25c: never started"
 bg r25c2 MAXGPT_RUN=r25c MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=50000; B=$BG
-wait "$A"; wait "$B"; rc=$?
-[ $rc -eq 0 ] && [ -f "$T/r25c/DONE" ] && grep -q "pid $A is training this run on 4 GPU(s); this job has 1: asking it to checkpoint and hand over" "$T/r25c2.log" || fail "r25c: rc=$rc $(cat "$T/r25c2.log")"
+until_true 'case "$(head -n 1 "$T/r25c/WAITING" 2>/dev/null)" in "pid '"$B"' 1 "*) true;; *) false;; esac' || fail "r25c2: the smaller job never signed up to wait: $(cat "$T/r25c2.log")"
+sleep 1
+[ ! -e "$T/r25c/STOP" ] && kill -0 "$A" 2>/dev/null && kill -0 "$B" 2>/dev/null && [ "$(launches r25c)" = 1 ] || fail "r25c2: a job with less speed must neither stop the one in charge nor leave when that one is about to end: $(ls "$T/r25c") $(cat "$T/r25c2.log")"
+grep -q "pid $A is training this run on 4 GPU(s) and its time ends in 1 minute(s); this job has 1: staying to take the run when it has finished (it is not asked to stop)" "$T/r25c2.log" || fail "r25c2: $(cat "$T/r25c2.log")"
+[ "$(grep -c "staying to take the run" "$T/r25c2.log")" = 1 ] || fail "r25c2: that it stays is said once, not at every look: $(cat "$T/r25c2.log")"
+kill -USR1 "$A"; wait "$A"; rc=$?                                    # the bigger job reaches its own limit
+[ $rc -eq 0 ] && grep -q "link ended cleanly at step 3: handing the run to pid $B 1 " "$T/r25c.log" || fail "r25c: at its own end the bigger job should name the job that stayed: rc=$rc $(cat "$T/r25c.log")"
+[ "$(rq r25c | tail -n 1)" = "begin=now+6hours|ifnone=1|args=4" ] && [ "$(rqn r25c)" = 2 ] || fail "r25c: the bigger link asks for a later look (a link of 30 seconds like it could never take the run back), and wakes nobody: '$(rq r25c)'"
+wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r25c/DONE" ] && [ "$(launches r25c)" = 2 ] && [ ! -e "$T/r25c/WAITING" ] || fail "r25c2: the job that stayed should have trained: rc=$rc $(ls "$T/r25c") $(cat "$T/r25c2.log")"
+# when the bigger one is not about to end, the smaller one leaves, and asks for a look for the moment it would stay (half an hour before that end)
+mkdir -p "$T/r25r"; bg r25r MAXGPT_RUN=r25r MAXGPT_GPUS=4 FAKE_MODE=train MAXGPT_LIMIT_S=10000; A=$BG
+until_true '[ -f "$T/r25r/LAUNCHED" ]' || fail "r25r: never started"
+fg r25r2 MAXGPT_RUN=r25r MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=900000 "$RQ" RQ_LOG="$T/r25r.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25r)" = "begin=now+137minutes|ifnone=1|args=1" ] && [ ! -e "$T/r25r/STOP" ] && [ ! -e "$T/r25r/WAITING" ] && [ "$(launches r25r)" = 1 ] || fail "r25r2: rc=$rc '$(rq r25r)' $(ls "$T/r25r") $(cat "$T/r25r2.log")"
+grep -q "pid $A is training this run on 4 GPU(s); this job has 1: nothing to do (it can still train for 66[67] GPU-minutes, this job for 15000)" "$T/r25r2.log" || fail "r25r2: $(cat "$T/r25r2.log")"
+# how long before that end it stays is a setting
+fg r25r3 MAXGPT_RUN=r25r MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=900000 MAXGPT_WAIT_END=4000 "$RQ" RQ_LOG="$T/r25r3.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25r3)" = "begin=now+100minutes|ifnone=1|args=1" ] && [ ! -e "$T/r25r/WAITING" ] || fail "r25r3: rc=$rc '$(rq r25r3)' $(cat "$T/r25r3.log")"
+bg r25r4 MAXGPT_RUN=r25r MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=900000 MAXGPT_WAIT_END=10000; B=$BG
+until_true 'case "$(head -n 1 "$T/r25r/WAITING" 2>/dev/null)" in "pid '"$B"' 1 "*) true;; *) false;; esac' || fail "r25r4: with a longer wait allowed the smaller job should stay: $(cat "$T/r25r4.log")"
+grep -q "its time ends in 16[67] minute(s); this job has 1: staying" "$T/r25r4.log" || fail "r25r4: $(cat "$T/r25r4.log")"
+# a job of the bigger one's own kind that comes to renew the run is not held back by the smaller one that waits: it asks, and the smaller one leaves
+bg r25r5 MAXGPT_RUN=r25r MAXGPT_GPUS=4 FAKE_MODE=train MAXGPT_LIMIT_S=40000 MAXGPT_HANDOFF_WAIT=30; C=$BG
+wait "$A"; rc=$?
+[ $rc -eq 0 ] && grep -q "handing the run to pid $C 4 " "$T/r25r.log" || fail "r25r5: the link that renews the run should get it: rc=$rc $(cat "$T/r25r.log") $(cat "$T/r25r5.log")"
+wait "$B"; rc=$?
+[ $rc -eq 0 ] && grep -q "pid $C (4 GPU(s)) is waiting to take over this run; this job has 1: nothing to do" "$T/r25r4.log" || fail "r25r4: the smaller job should give way to the link that asked: rc=$rc $(cat "$T/r25r4.log")"
+until_true '[ "$(launches r25r)" = 2 ]' || fail "r25r5: never trained: $(cat "$T/r25r5.log")"
+case "$(owner r25r)" in "pid $C 4 "*) ;; *) fail "r25r5: '$(owner r25r)'";; esac
+touch "$T/r25r/STOP"; wait "$C"
+# a smaller job that could not go on for a quarter of an hour after the bigger one's end has no reason to stay
+mkdir -p "$T/r25s"; bg r25s MAXGPT_RUN=r25s MAXGPT_GPUS=4 FAKE_MODE=train MAXGPT_LIMIT_S=200; A=$BG
+until_true '[ -f "$T/r25s/LAUNCHED" ]' || fail "r25s: never started"
+fg r25s2 MAXGPT_RUN=r25s MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=1000; rc=$?
+[ $rc -eq 0 ] && [ ! -e "$T/r25s/WAITING" ] && [ ! -e "$T/r25s/STOP" ] && grep -q "this job has 1: nothing to do" "$T/r25s2.log" || fail "r25s2: rc=$rc $(ls "$T/r25s") $(cat "$T/r25s2.log")"
+# of two smaller jobs that would both stay, the one that could take the run from the other keeps the place
+bg r25s3 MAXGPT_RUN=r25s MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=5000; W=$BG
+until_true 'case "$(head -n 1 "$T/r25s/WAITING" 2>/dev/null)" in "pid '"$W"' 1 "*) true;; *) false;; esac' || fail "r25s3: never signed up to wait: $(cat "$T/r25s3.log")"
+fg r25s4 MAXGPT_RUN=r25s MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=6000; rc=$?
+[ $rc -eq 0 ] && grep -q "pid $W (1 GPU(s)) is waiting to take over this run; this job has 1: nothing to do" "$T/r25s4.log" || fail "r25s4: a job like the one that waits must leave it its place: rc=$rc $(cat "$T/r25s4.log")"
+bg r25s5 MAXGPT_RUN=r25s MAXGPT_GPUS=2 FAKE_MODE=train MAXGPT_LIMIT_S=5000; N=$BG
+wait "$W"; rc=$?
+[ $rc -eq 0 ] && grep -q "pid $N (2 GPU(s)) is waiting to take over this run; this job has 1: nothing to do" "$T/r25s3.log" || fail "r25s3: one card should give its place to two that also wait: rc=$rc $(cat "$T/r25s3.log") $(cat "$T/r25s5.log")"
+[ ! -e "$T/r25s/STOP" ] && kill -0 "$A" 2>/dev/null || fail "r25s5: two cards do not stop four either: $(ls "$T/r25s")"
+kill -USR1 "$A"; wait "$A"
+until_true '[ "$(launches r25s)" = 2 ]' || fail "r25s5: the two-card job that stayed never trained: $(cat "$T/r25s5.log")"
+case "$(owner r25s)" in "pid $N 2 "*) ;; *) fail "r25s5: '$(owner r25s)'";; esac
+touch "$T/r25s/STOP"; wait "$N"
+# a job of the SAME speed with a little more time does not stay either: staying is for jobs that may not ask; this one comes back when it can
+mkdir -p "$T/r25t"; bg r25t MAXGPT_RUN=r25t MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=1700; A=$BG
+until_true '[ -f "$T/r25t/LAUNCHED" ]' || fail "r25t: never started"
+fg r25t2 MAXGPT_RUN=r25t MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=2000 MAXGPT_RENEW_GAIN=100 "$RQ" RQ_LOG="$T/r25t.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r25t)" = "begin=now+7minutes|ifnone=1|args=1" ] && [ ! -e "$T/r25t/WAITING" ] && [ ! -e "$T/r25t/STOP" ] && ! grep -q "staying" "$T/r25t2.log" || fail "r25t2: rc=$rc '$(rq r25t)' $(ls "$T/r25t") $(cat "$T/r25t2.log")"
+touch "$T/r25t/STOP"; wait "$A"
+# a bigger job that is long past its own deadline and still there (its limit was raised, or the line is wrong): the smaller one neither stays nor looks every five minutes
+mkdir -p "$T/r25u/LOCK"; echo "pid $$ 4 somewhere 0 $(( $(date +%s) - 5000 )) 100" > "$T/r25u/LOCK/owner"
+fg r25u MAXGPT_RUN=r25u MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=50000 "$RQ" RQ_LOG="$T/r25u.rq"; rc=$?
+[ $rc -eq 0 ] && [ ! -f "$T/r25u/LAUNCHED" ] && [ ! -e "$T/r25u/WAITING" ] && [ ! -e "$T/r25u/STOP" ] && [ "$(rq r25u)" = "begin=now+6hours|ifnone=1|args=1" ] || fail "r25u: rc=$rc '$(rq r25u)' $(ls "$T/r25u") $(cat "$T/r25u.log")"
+echo "pid $$ 4 somewhere 0 $(( $(date +%s) - 600 )) 100" > "$T/r25u/LOCK/owner"       # ten minutes past it: that is still "about to end"
+fg r25u3 MAXGPT_RUN=r25u MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=200 "$RQ" RQ_LOG="$T/r25u3.rq"; rc=$?   # too short a job to stay, but a look five minutes on is in order
+[ $rc -eq 0 ] && [ ! -e "$T/r25u/WAITING" ] && [ "$(rq r25u3)" = "begin=now+5minutes|ifnone=1|args=1" ] || fail "r25u3: rc=$rc '$(rq r25u3)' $(cat "$T/r25u3.log")"
+bg r25u2 MAXGPT_RUN=r25u MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=50000; B=$BG
+until_true 'case "$(head -n 1 "$T/r25u/WAITING" 2>/dev/null)" in "pid '"$B"' 1 "*) true;; *) false;; esac' || fail "r25u2: never signed up to wait: $(cat "$T/r25u2.log")"
+grep -q "its time ends in 0 minute(s); this job has 1: staying" "$T/r25u2.log" || fail "r25u2: $(cat "$T/r25u2.log")"
+rm -rf "$T/r25u/LOCK"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r25u/DONE" ] || fail "r25u2: rc=$rc $(cat "$T/r25u2.log")"
 # a bigger job with little time leaves a smaller one with a lot alone
 mkdir -p "$T/r25d"; bg r25d MAXGPT_RUN=r25d MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=30000; A=$BG
 until_true '[ -f "$T/r25d/LAUNCHED" ]' || fail "r25d: never started"
@@ -712,8 +793,21 @@ bg r27a3 MAXGPT_RUN=r27a MAXGPT_GPUS=4 FAKE_MODE=finish "MAXGPT_PREFLIGHT=bash $
 wait "$A"; wait "$B"; rc=$?
 [ ! -e "$T/r27a3.dry" ] || fail "r27a3: no trial may run unless MAXGPT_DRYRUN_STEPS asks for one"
 [ $rc -eq 0 ] && [ -f "$T/r27a/DONE" ] && [ "$(grep -c called "$T/r27a3.pf")" = 1 ] || fail "r27a3: with the check passing the hand-over goes ahead, and the check runs once: rc=$rc $(cat "$T/r27a3.pf" 2>&1) $(cat "$T/r27a3.log")"
-mkdir -p "$T/r27b"; fg r27b MAXGPT_RUN=r27b MAXGPT_GPUS=4 FAKE_MODE=finish "MAXGPT_PREFLIGHT=bash $T/pf.sh" PF_LOG="$T/r27b.pf" PF_RC=1; rc=$?
-[ $rc -eq 0 ] && [ -f "$T/r27b/DONE" ] && [ ! -e "$T/r27b.pf" ] || fail "r27b: a run nobody is training needs no check: rc=$rc $(cat "$T/r27b.log")"
+# a run nobody is training: the check still comes before the trainer (a card that hangs would hold the run until the watchdog), and a job that fails it leaves the run free
+mkdir -p "$T/r27b"; fg r27b MAXGPT_RUN=r27b MAXGPT_GPUS=4 FAKE_MODE=finish "MAXGPT_PREFLIGHT=bash $T/pf.sh" PF_LOG="$T/r27b.pf" PF_RC=1 "$RQ" RQ_LOG="$T/r27b.rq"; rc=$?
+[ $rc -eq 8 ] && [ ! -e "$T/r27b/LAUNCHED" ] && [ ! -e "$T/r27b/DONE" ] && [ ! -e "$T/r27b/LOCK" ] && [ "$(cat "$T/r27b.pf")" = "called " ] || fail "r27b: with its check failing a job must not train an idle run either: rc=$rc $(ls "$T/r27b") $(cat "$T/r27b.log")"
+[ "$(rq r27b)" = "begin=now+6hours|ifnone=1|args=4" ] && grep -q "the check of this job's cards failed (bash $T/pf.sh): not training on " "$T/r27b.log" || fail "r27b: it asks for one later try and wakes nobody (were the check to fail everywhere, the links would wake each other for ever): '$(rq r27b)' $(cat "$T/r27b.log")"
+fg r27b2 MAXGPT_RUN=r27b MAXGPT_GPUS=4 FAKE_MODE=finish "MAXGPT_PREFLIGHT=bash $T/pf.sh" PF_LOG="$T/r27b2.pf"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r27b/DONE" ] && [ "$(grep -c called "$T/r27b2.pf")" = 1 ] || fail "r27b2: with the check passing the idle run is trained, after one check: rc=$rc $(cat "$T/r27b2.pf" 2>&1) $(cat "$T/r27b2.log")"
+# a job that stays for the end of a faster one checks its cards when it decides to stay, once
+mkdir -p "$T/r27c"; bg r27c MAXGPT_RUN=r27c MAXGPT_GPUS=4 FAKE_MODE=train FAKE_STEP=2 MAXGPT_LIMIT_S=60; A=$BG
+until_true '[ -f "$T/r27c/LAUNCHED" ]' || fail "r27c: never started"
+fg r27c2 MAXGPT_RUN=r27c MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=50000 "MAXGPT_PREFLIGHT=bash $T/pf.sh" PF_LOG="$T/r27c2.pf" PF_RC=1 "$RQ" RQ_LOG="$T/r27c2.rq"; rc=$?
+[ $rc -eq 8 ] && [ ! -e "$T/r27c/WAITING" ] && [ ! -e "$T/r27c/STOP" ] && [ "$(rq r27c2)" = "begin=now+6hours|ifnone=1|args=1" ] && grep -q "the check of this job's cards failed (bash $T/pf.sh): not staying for the end of pid $A" "$T/r27c2.log" || fail "r27c2: a job whose check fails must not sign up to wait: rc=$rc '$(rq r27c2)' $(ls "$T/r27c") $(cat "$T/r27c2.log")"
+bg r27c3 MAXGPT_RUN=r27c MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=50000 "MAXGPT_PREFLIGHT=bash $T/pf.sh" PF_LOG="$T/r27c3.pf"; B=$BG
+until_true 'case "$(head -n 1 "$T/r27c/WAITING" 2>/dev/null)" in "pid '"$B"' 1 "*) true;; *) false;; esac' || fail "r27c3: never signed up to wait: $(cat "$T/r27c3.log")"
+kill -USR1 "$A"; wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r27c/DONE" ] && [ "$(grep -c called "$T/r27c3.pf")" = 1 ] || fail "r27c3: the job that stayed trains after ONE check: rc=$rc $(cat "$T/r27c3.pf" 2>&1) $(cat "$T/r27c3.log")"
 
 echo "[28] a job with several GPUs, when none of its size has trained the run, tries the trainer in a folder of its own first"
 mkdir -p "$T/r28a"; bg r28a MAXGPT_RUN=r28a MAXGPT_GPUS=1 FAKE_MODE=train; A=$BG
@@ -888,12 +982,16 @@ until_true '[ -f "$T/r31c/LAUNCHED" ]' || fail "r31c: never started"
 bg r31c2 MAXGPT_RUN=r31c MAXGPT_GPUS=1 FAKE_MODE=finish; B=$BG
 wait "$A"; wait "$B"; rc=$?
 [ $rc -eq 0 ] && [ -f "$T/r31c/DONE" ] || fail "r31c2: one full-speed card (1.0) should take over from two slow ones (0.62): rc=$rc $(cat "$T/r31c2.log")"
-# the moment a slow link is of use again is worked out with the weights too
+# a slow link never takes the run from a faster card, however much longer it could go on: its next look is for the moment it would stay, half an hour before that card's time ends
 mkdir -p "$T/r31d"; bg r31d MAXGPT_RUN=r31d MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=19440; A=$BG
 until_true '[ -f "$T/r31d/LAUNCHED" ]' || fail "r31d: never started"
 fg r31d2 MAXGPT_RUN=r31d MAXGPT_GPUS=1 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r31d.rq"; rc=$?
-[ $rc -eq 0 ] && [ "$(rq r31d)" = "begin=now+200minutes|ifnone=1|args=1" ] || fail "r31d2: rc=$rc '$(rq r31d)' $(cat "$T/r31d2.log")"
-touch "$T/r31d/STOP"; wait "$A"
+[ $rc -eq 0 ] && [ "$(rq r31d)" = "begin=now+294minutes|ifnone=1|args=1" ] || fail "r31d2: rc=$rc '$(rq r31d)' $(cat "$T/r31d2.log")"
+fg r31d3 MAXGPT_RUN=r31d MAXGPT_GPUS=3 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_LIMIT_S=900000; rc=$?   # three slow cards (0.93) with forty times the time are still slower than one fast card
+[ $rc -eq 0 ] && [ ! -e "$T/r31d/STOP" ] && [ ! -e "$T/r31d/WAITING" ] && [ "$(launches r31d)" = 1 ] || fail "r31d3: rc=$rc $(ls "$T/r31d") $(cat "$T/r31d3.log")"
+bg r31d4 MAXGPT_RUN=r31d MAXGPT_GPUS=4 MAXGPT_GPU_WEIGHT=25 FAKE_MODE=finish MAXGPT_LIMIT_S=900000; B=$BG   # four cards worth 25 each come to the same speed as the fast card: with more time they may ask
+wait "$A"; wait "$B"; rc=$?
+[ $rc -eq 0 ] && [ -f "$T/r31d/DONE" ] && grep -q "this job has 4: asking it to checkpoint and hand over" "$T/r31d4.log" || fail "r31d4: a job of the same speed with far more time should take over: rc=$rc $(cat "$T/r31d4.log")"
 # a worth that is not a number counts as 100
 mkdir -p "$T/r31e"; bg r31e MAXGPT_RUN=r31e MAXGPT_GPUS=1 MAXGPT_GPU_WEIGHT=fast FAKE_MODE=train; A=$BG
 until_true '[ -f "$T/r31e/LAUNCHED" ]' || fail "r31e: never started"
@@ -926,11 +1024,30 @@ fg r31f4b MAXGPT_RUN=r31f MAXGPT_GPUS=4 MAXGPT_GPU_WEIGHT=31 MAXGPT_CARD_TAG=p F
 bg r31f5 MAXGPT_RUN=r31f MAXGPT_GPUS=4 FAKE_MODE=finish; B=$BG       # full-speed cards are not held back by the slow kind's note
 wait "$A"; wait "$B"; rc=$?
 [ $rc -eq 0 ] && [ -f "$T/r31f/DONE" ] || fail "r31f5: NO_TAKEOVER.p4 must not hold back a g4 job: rc=$rc $(cat "$T/r31f5.log")"
-# a full-speed link's next look at a run in the hands of slow cards is worked out with their worth
+# a job that waits is measured with the worth of its cards as well: two slow cards (0.62) stay for the end of one fast card, and a fast card that comes to renew the run is not held back by them
+mkdir -p "$T/r31q"; bg r31q MAXGPT_RUN=r31q MAXGPT_GPUS=1 FAKE_MODE=train FAKE_STEP=2 MAXGPT_LIMIT_S=60; A=$BG
+until_true '[ -f "$T/r31q/LAUNCHED" ]' || fail "r31q: never started"
+bg r31q_w MAXGPT_RUN=r31q MAXGPT_GPUS=2 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_LIMIT_S=50000; W=$BG
+until_true 'case "$(head -n 1 "$T/r31q/WAITING" 2>/dev/null)" in "pid '"$W"' 2 "*) true;; *) false;; esac' || fail "r31q_w: two slow cards should stay for the end of one fast card: $(cat "$T/r31q_w.log")"
+bg r31q_c MAXGPT_RUN=r31q MAXGPT_GPUS=1 FAKE_MODE=train MAXGPT_LIMIT_S=10000 MAXGPT_HANDOFF_WAIT=30; C=$BG
+wait "$A"; rc=$?
+[ $rc -eq 0 ] && grep -q "handing the run to pid $C 1 " "$T/r31q.log" || fail "r31q_c: the fast card that renews the run should get it: rc=$rc $(cat "$T/r31q.log") $(cat "$T/r31q_c.log")"
+wait "$W"; rc=$?
+[ $rc -eq 0 ] && grep -q "pid $C (1 GPU(s)) is waiting to take over this run; this job has 2: nothing to do" "$T/r31q_w.log" || fail "r31q_w: rc=$rc $(cat "$T/r31q_w.log")"
+until_true '[ "$(launches r31q)" = 2 ]' || fail "r31q_c: never trained: $(cat "$T/r31q_c.log")"
+case "$(owner r31q)" in "pid $C 1 "*) ;; *) fail "r31q_c: '$(owner r31q)'";; esac
+touch "$T/r31q/STOP"; wait "$C"
+# a faster link that cannot take the run yet (its limit is too short) works out its next look with the slow cards' worth
+mkdir -p "$T/r31p"; bg r31p MAXGPT_RUN=r31p MAXGPT_GPUS=2 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=train MAXGPT_LIMIT_S=12000; A=$BG
+until_true '[ -f "$T/r31p/LAUNCHED" ]' || fail "r31p: never started"
+fg r31p2 MAXGPT_RUN=r31p MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=3600 "$RQ" RQ_LOG="$T/r31p.rq"; rc=$?
+[ $rc -eq 0 ] && [ "$(rq r31p)" = "begin=now+136minutes|ifnone=1|args=1" ] && [ ! -e "$T/r31p/STOP" ] && [ ! -e "$T/r31p/WAITING" ] || fail "r31p2: rc=$rc '$(rq r31p)' $(cat "$T/r31p2.log")"
+touch "$T/r31p/STOP"; wait "$A"
+# a full-speed link's next look at a run in the hands of slow cards that come to more than it
 mkdir -p "$T/r31j"; bg r31j MAXGPT_RUN=r31j MAXGPT_GPUS=8 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=train MAXGPT_LIMIT_S=6367; A=$BG
 until_true '[ -f "$T/r31j/LAUNCHED" ]' || fail "r31j: never started"
 fg r31j2 MAXGPT_RUN=r31j MAXGPT_GPUS=1 FAKE_MODE=finish MAXGPT_LIMIT_S=3600 "$RQ" RQ_LOG="$T/r31j.rq"; rc=$?
-[ $rc -eq 0 ] && [ "$(rq r31j)" = "begin=now+90minutes|ifnone=1|args=1" ] || fail "r31j2: rc=$rc '$(rq r31j)' $(cat "$T/r31j2.log")"
+[ $rc -eq 0 ] && [ "$(rq r31j)" = "begin=now+77minutes|ifnone=1|args=1" ] || fail "r31j2: one fast card is slower than eight slow ones (1.0 against 2.48), so it looks again half an hour before their time ends: rc=$rc '$(rq r31j)' $(cat "$T/r31j2.log")"
 touch "$T/r31j/STOP"; wait "$A"
 # a waiting job's cards count for what they are worth: four full-speed cards go ahead of eight slow ones that wait
 mkdir -p "$T/r31k"; bg r31k MAXGPT_RUN=r31k MAXGPT_GPUS=1 FAKE_MODE=stubborn FAKE_SECS=6; A=$BG
@@ -949,7 +1066,7 @@ mkdir -p "$T/r31l"; bg r31l MAXGPT_RUN=r31l MAXGPT_GPUS=1 FAKE_MODE=train FAKE_S
 until_true '[ "$(rqn r31l)" = 1 ]' || fail "r31l: never started"
 bg r31l2 MAXGPT_RUN=r31l MAXGPT_GPUS=8 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_LIMIT_S=4043; B=$BG
 wait "$A"; wait "$B"
-[ "$(rq r31l | tail -n 1)" = "begin=now+60minutes|ifnone=1|args=1" ] && [ "$(rqn r31l)" = 2 ] || fail "r31l: '$(rq r31l)' $(cat "$T/r31l.log")"
+[ "$(rq r31l | tail -n 1)" = "begin=now+38minutes|ifnone=1|args=1" ] && [ "$(rqn r31l)" = 2 ] || fail "r31l: the link that handed over is the slower one now, and looks again half an hour before the eight slow cards' time ends: '$(rq r31l)' $(cat "$T/r31l.log")"
 # and a slow link's own successor is parked as for any link of its kind: a third of the way through
 mkdir -p "$T/r31m"; fg r31m MAXGPT_RUN=r31m MAXGPT_GPUS=2 MAXGPT_GPU_WEIGHT=31 FAKE_MODE=finish MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r31m.rq"
 [ "$(rq r31m)" = "begin=now+200minutes|ifnone=1|args=2" ] || fail "r31m: '$(rq r31m)'"

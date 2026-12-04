@@ -31,17 +31,22 @@
 # Jobs of different sizes and lengths may be queued for the same run (on a busy cluster a one-hour
 # one-GPU job starts within hours, a two-day one within days, a four-GPU job hardly ever;
 # slurm/aces/queue_run.sh submits one of each). The run folder holds a lock, so only one of them
-# trains at a time, and the run goes to the job that can train it for longer: each job is measured
-# by its GPUs times the seconds left of its time limit, and a job that can give half as much again
-# as the one that is training (and at least MAXGPT_RENEW_GAIN seconds more, default 900) asks it to
-# checkpoint and hand over. Any other job exits at once. So a long job takes over from a short one,
-# a big one from a small one, and a job of the same kind renews the run once the one in charge is
-# a third of the way through its limit. A job that does not know its limit (outside Slurm) falls back
-# to: the bigger job wins. Cards of unequal speed are counted by MAXGPT_GPU_WEIGHT, the worth of one
-# of the job's GPUs in hundredths of the fastest kind (default 100; an Intel Max 1100 beside H100s
-# is about 31), so eight slow cards are not taken for more than four fast ones. The step count, the schedule and the data read are the same for every
-# GPU count, so the run does not notice a change. A watchdog stops a trainer that has gone silent,
-# so a hung process cannot burn the rest of the time limit.
+# trains at a time, and the run goes to the job that can train it for longer without ever going
+# to a slower one early: each job is measured by its GPUs times the seconds left of its time
+# limit, and a job that has at least the speed of the one that is training and can give half as
+# much again (and at least MAXGPT_RENEW_GAIN seconds more, default 900) asks it to checkpoint and
+# hand over. So a long job takes over from a short one of no more speed, a big one from a small
+# one, and a job of the same kind renews the run once the one in charge is a third of the way
+# through its limit. A job with less speed never asks: when the one in charge ends within
+# MAXGPT_WAIT_END seconds (default 1800) it stays and takes the run the moment that job has
+# finished by itself, and otherwise it exits at once and comes back for that moment. A job that
+# does not know its limit (outside Slurm) falls back to: the bigger job wins. Speed is the
+# number of GPUs times MAXGPT_GPU_WEIGHT, the worth of one of the job's GPUs in hundredths of the
+# fastest kind (default 100; an Intel Max 1100 beside H100s is 31 alone and 20 as one of eight),
+# so eight slow cards are not taken for more than four fast ones. The step count, the schedule
+# and the data read are the same for every GPU count, so the run does not notice a change. A
+# watchdog stops a trainer that has gone silent, so a hung process cannot burn the rest of the
+# time limit.
 #
 # Before a job asks a working trainer to stop it shows that it can train: MAXGPT_PREFLIGHT, when
 # set, is a command that must succeed, and with MAXGPT_DRYRUN_STEPS above 0 a job with several GPUs
@@ -115,10 +120,25 @@ fi
 
 if [ -f "$RUN/PAUSED" ]; then
     say "PAUSED is present ($(cat "$RUN/PAUSED")): the run was stopped on purpose at that step. Nothing to do."
-    say "To continue the same run: delete $RUN/PAUSED and submit without MAXGPT_PAUSE_AT_STEP (or with a later step)."
+    say "To continue the same run: put a later step (or the word none) in $RUN/PAUSE_AT, or submit without MAXGPT_PAUSE_AT_STEP, and delete $RUN/PAUSED."
     exit 0
 fi
 PAUSE="${MAXGPT_PAUSE_AT_STEP:-}"               # stop on purpose at this step, for example 19072 (20B tokens)
+# $RUN/PAUSE_AT, when it is there, takes the place of that setting for every link that starts from
+# then on: one line with a step, or the word none for a run that goes to its end. It is how the
+# stopping point of a run is moved when its links are already queued (each link hands its own
+# setting on to its successors, so the queue alone would keep the old step for ever). A link that
+# is training keeps the step it started with: `touch $RUN/STOP` ends it cleanly, and the links
+# that follow read the file.
+if [ -f "$RUN/PAUSE_AT" ]; then
+    p="$(head -n 1 "$RUN/PAUSE_AT" 2>/dev/null | tr -d '\r')"
+    p="${p#"${p%%[![:space:]]*}"}"; p="${p%"${p##*[![:space:]]}"}"      # without the blanks around it
+    case "$p" in
+        none) PAUSE="";;
+        ''|*[!0-9]*|0*) say "PAUSE_AT in $RUN holds '$p', which is neither a step nor the word none: keeping ${PAUSE:-no pause step}";;
+        *) PAUSE="$p";;
+    esac
+fi
 PAUSE_ARGS=""
 [ -n "$PAUSE" ] && PAUSE_ARGS="--pause-at-step $PAUSE"
 
@@ -142,6 +162,7 @@ SCHED_POLL="${MAXGPT_SCHED_POLL:-20}"
 BLANK_TRIES="${MAXGPT_BLANK_TRIES:-30}"         # looks at a lock folder without an owner line before it is cleared
 BLANK_POLL="${MAXGPT_BLANK_POLL:-2}"
 RENEW_GAIN="${MAXGPT_RENEW_GAIN:-900}"          # a take-over must add at least this many seconds of training (per GPU)
+WAIT_END="${MAXGPT_WAIT_END:-1800}"             # a job with less speed stays and waits when the one in charge ends within this many seconds
 MIN_LOOK="${MAXGPT_MIN_LOOK:-300}"              # a link that leaves is not followed by another look sooner than this
 PREFLIGHT="${MAXGPT_PREFLIGHT:-}"               # a command that must succeed before this job asks a working trainer to stop
 DRYRUN_STEPS="${MAXGPT_DRYRUN_STEPS:-0}"        # steps of the trial a job with several GPUs runs first (0: no trial)
@@ -151,6 +172,8 @@ WEIGHT="${MAXGPT_GPU_WEIGHT:-100}"              # the worth of one of this job's
 case "$WEIGHT" in ''|*[!0-9]*|0) WEIGHT=100;; esac
 TAG="${MAXGPT_CARD_TAG:-g}"                     # the letter for this job's kind of card in RAN.<tag><GPUs> and its kin
 ASKED=""                                        # the job this one has asked to stop ("slurm <id>" or "pid <id>"), once it has
+STAYS=""                                        # the job whose own end this one is waiting for, once it has said so
+CHECKED=""                                      # set once MAXGPT_PREFLIGHT has passed for this job outside a hand-over
 READY=""                                        # set once this job has shown that it can train (ready_to_take_over)
 TOOK_OVER=""                                    # set when this job got the run from a trainer it asked to stop
 DRY_PID=""
@@ -241,15 +264,18 @@ units() {
 
 # takes_over G DEADLINE WEIGHT -> 0 when this job should ask a job with G GPUs (each worth
 # WEIGHT), and that deadline, for the run. Each is measured by what it can still give the run:
-# GPUs times their worth times seconds left. This job asks when it can give half as much again as
-# the other, and at least RENEW_GAIN seconds of its own GPUs more (a restart has to pay for
-# itself). When a deadline is unknown, the job whose GPUs come to more wins.
+# GPUs times their worth times seconds left. This job asks when its GPUs come to at least as much
+# as the other's (a job with less speed never stops a faster one, however long it could go on
+# itself: see waits_for_end), it can give half as much again as the other, and at least
+# RENEW_GAIN seconds of its own GPUs more (a restart has to pay for itself). When a deadline is
+# unknown, the job whose GPUs come to more wins.
 takes_over() {
     local hd="${2:-0}" now mine theirs me them
     [ -e "$RUN/NO_TAKEOVER.$TAG$GPUS" ] && return 1
     me="$(units "$GPUS" "$WEIGHT")"; them="$(units "${1:-0}" "${3:-100}")"
     is_num "$hd" || hd=0
     if [ "$DEADLINE" -gt 0 ] && [ "$hd" -gt 0 ]; then
+        [ "$me" -ge "$them" ] || return 1
         now="$(date +%s)"
         mine=$(( me * (DEADLINE - now) )); theirs=$(( them * (hd - now) ))
         [ "$theirs" -lt 0 ] && theirs=0
@@ -259,9 +285,35 @@ takes_over() {
     [ "$me" -gt "$them" ]
 }
 
+# waits_for_end G DEADLINE WEIGHT -> 0 when this job should stay and wait for a job with G GPUs
+# (each worth WEIGHT) and that deadline to finish by itself: that job has more speed, so it is
+# not asked to stop; it ends within WAIT_END seconds (and is not that long overdue); and this job
+# can then go on for at least RENEW_GAIN seconds more.
+waits_for_end() {
+    local hd="${2:-0}" now me them
+    me="$(units "$GPUS" "$WEIGHT")"; them="$(units "${1:-0}" "${3:-100}")"
+    is_num "$hd" || hd=0
+    { [ "$DEADLINE" -gt 0 ] && [ "$hd" -gt 0 ] && [ "$me" -lt "$them" ]; } || return 1
+    now="$(date +%s)"
+    [ $((hd - now)) -le "$WAIT_END" ] && [ $((now - hd)) -le "$WAIT_END" ] && [ $((DEADLINE - hd)) -ge "$RENEW_GAIN" ]
+}
+
+# past_waiter G WEIGHT -> 0 when this job need not give way to a waiting job with G GPUs (each
+# worth WEIGHT) although it could not take the run from that job: the waiting job has less speed
+# than the one in charge, so it only waits for that one's end, and this job could ask the one in
+# charge for the run now (a link of the same kind that comes to renew it, for one).
+past_waiter() {
+    local wg="${1:-0}" ww="${2:-100}" line
+    line="$(first_line "$LOCK/owner")"
+    [ -n "$line" ] || return 1
+    set -- $line
+    [ "$(units "$wg" "$ww")" -lt "$(units "${3:-0}" "${7:-100}")" ] && takes_over "${3:-0}" "${6:-0}" "${7:-100}"
+}
+
 # next_look G DEADLINE WEIGHT -> a begin time for the next link like this one, given the job that
 # has the run: the moment such a link could take over (takes_over, solved for the other's time
-# left), not sooner than MIN_LOOK seconds and not later than RECHECK.
+# left) or, for a link with less speed, the moment it would stay and wait for the other's end
+# (waits_for_end); not sooner than MIN_LOOK seconds and not later than RECHECK.
 next_look() {
     local hd="${2:-0}" now left a b x me them
     me="$(units "$GPUS" "$WEIGHT")"; them="$(units "${1:-0}" "${3:-100}")"
@@ -273,6 +325,10 @@ next_look() {
     a=$(( me * (LIMIT_S - RENEW_GAIN) / them )); [ "$a" -lt 0 ] && a=0   # the other's time left at which the first test passes
     b=$(( 2 * me * LIMIT_S / (3 * them) ))                                # and the second
     [ "$b" -lt "$a" ] && a="$b"
+    if [ "$me" -lt "$them" ]; then                                        # less speed: the time left at which this link would stay,
+        a="$WAIT_END"                                                     # and no early look at a job that is long past its own deadline
+        [ $((0 - left)) -gt "$WAIT_END" ] && { echo "$RECHECK"; return 0; }
+    fi
     x=$((left - a)); [ "$x" -lt "$MIN_LOOK" ] && x="$MIN_LOOK"
     if [ "$x" -ge "$RECHECK_S" ]; then echo "$RECHECK"; else echo "now+$(( (x + 59) / 60 ))minutes"; fi
     return 0
@@ -350,7 +406,7 @@ ready_to_take_over() {
 }
 
 acquire_run() {
-    local t0 line kind id g hd w st blank=0 silent=0
+    local t0 line kind id g hd w st mins blank=0 silent=0
     t0="$(date +%s)"
     while :; do
         # another job is already waiting for this run: it goes first, unless this one would take the run from it too
@@ -361,7 +417,7 @@ acquire_run() {
                 alive "$kind" "$id"; st=$?
                 if [ "$st" -eq 1 ]; then
                     rm -f "$WAITING"
-                elif ! takes_over "$g" "$hd" "$w"; then
+                elif ! takes_over "$g" "$hd" "$w" && ! past_waiter "$g" "$w"; then
                     say "$kind $id ($g GPU(s)) is waiting to take over this run; this job has $GPUS: nothing to do"
                     queue_again "$(next_look "$g" "$hd" "$w")" "to look again later"
                     exit 0
@@ -413,6 +469,23 @@ acquire_run() {
         fi
         # The question is asked once. While this job waits for the hand-over the answer is not looked at again:
         # the seconds that pass count against the job with more GPUs, and a job that has asked must not walk away.
+        if [ -z "$ASKED" ] && ! takes_over "$g" "$hd" "$w" && waits_for_end "$g" "$hd" "$w"; then
+            if [ -z "$CHECKED" ] && [ -n "$PREFLIGHT" ]; then          # a job that stays must be able to train when its turn comes
+                if ! $PREFLIGHT; then
+                    say "the check of this job's cards failed ($PREFLIGHT): not staying for the end of $kind $id"
+                    queue_again "$RECHECK" "to try again later"
+                    exit 8
+                fi
+                CHECKED=1
+            fi
+            if [ "$STAYS" != "$kind $id" ]; then  # said once per job in charge; the others are told through WAITING, as by a job that asked
+                STAYS="$kind $id"; mins=$(( (hd - $(date +%s) + 59) / 60 )); [ "$mins" -lt 0 ] && mins=0
+                say "$kind $id is training this run on $g GPU(s) and its time ends in $mins minute(s); this job has $GPUS: staying to take the run when it has finished (it is not asked to stop)"
+                echo "$ME_LINE" > "$WAITING"
+            fi
+            sleep "$HANDOFF_POLL"
+            continue
+        fi
         if [ -z "$ASKED" ] && ! takes_over "$g" "$hd" "$w"; then
             say "$kind $id is training this run on $g GPU(s); this job has $GPUS: nothing to do$(lease_note "$g" "$hd" "$w")"
             queue_again "$(next_look "$g" "$hd" "$w")" "to look again later"
@@ -475,6 +548,17 @@ trap 'release_run' EXIT
 trap 'say "signal received while waiting for the run: leaving"; [ -n "$ASKED" ] && rm -f "$STOP"; [ -n "$DRY_PID" ] && kill "$DRY_PID" 2>/dev/null; rm -rf "$RUN/.dryrun.$ME_ID"; exit 143' USR1 TERM
 acquire_run
 STEP0="$(ckpt_step)"; STEP0="${STEP0:-0}"        # where this link picks the run up
+
+# A job that found the run free has not shown yet that its cards answer (ready_to_take_over runs
+# only before a hand-over), and a card that hangs would cost the run 45 minutes here, until the
+# watchdog. So the same check comes first, and a job that fails it leaves the run to the others.
+# It does not wake them: were the check to fail everywhere, every link would start at once, fail
+# and wake the rest again.
+if [ -z "$READY" ] && [ -z "$CHECKED" ] && [ -n "$PREFLIGHT" ] && ! $PREFLIGHT; then
+    say "the check of this job's cards failed ($PREFLIGHT): not training on $(hostname). The run is left free for another link."
+    queue_again "$RECHECK" "to try again later"
+    exit 8                                       # the lock goes with the job (release_run, on EXIT)
+fi
 
 rm -f "$STOP"                                   # a stop request left over from the previous link, or from the hand-over
 trap 'say "time limit near: asking the trainer to checkpoint and stop"; touch "$STOP"' USR1

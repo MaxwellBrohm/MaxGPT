@@ -279,7 +279,7 @@ run a chain of 48-hour jobs.
 
 `scripts/test_restart.py` (the restart features and the `--anneal-data` option), `scripts/test_data.py`
 (mix, interleaving, continuation, download records), `scripts/test_slurm_chain.sh` (the chain script,
-checked under bash 3.2 and 5.3), `scripts/test_proxy_verdict.py` (the decision rule), plus the existing
+checked under bash 3.2 and 5.3), `scripts/test_slurm_data.sh` (the data build job), `scripts/test_proxy_verdict.py` (the decision rule), plus the existing
 suites. Every assertion was checked by breaking the code on purpose and watching the test fail.
 One real file was downloaded from the hub through `fetch_sources.py` on a laptop to prove the download,
 record and read path; the full 500 GB download has not been run anywhere yet.

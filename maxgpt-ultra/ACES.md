@@ -240,9 +240,13 @@ All from `maxgpt-ultra/`, with `A=<account from myproject -m>`.
 **5.1 Data.** `sbatch -A $A slurm/aces/data.sbatch` downloads about 500 GB through the proxy, trains
 the tokenizer, builds the proxy shards and then the 100B shards. Commit the tokenizer file.
 On 1 Dec the build was cancelled at 353 shards (35.3B tokens) to save CPU-hours (section 2a). It
-resumes where it stopped when the same job is submitted again (about 6 hours on 96 cores for the
-other 65B, then an hour for the decay-phase shards, which need the finished build). Do that after
-the presentation, or sooner if the run gets within 5B tokens of the last shard.
+resumes where it stopped when the same job is submitted again (now on 8 cores; then an hour or so
+for the decay-phase shards, which need the finished build). The plan was to do that after the
+presentation; since 4 Dec the run trains at 5B tokens a day and reaches the last shard about
+10 Dec, so the build has to be finished before then. Resuming is safe while the run trains: the
+build only writes new shard files and its own `progress.json`, the training list is replaced in
+one move at the end and only ever grows, and the chat data that is already there is left alone
+(`scripts/test_slurm_data.sh`). When the list has grown, move the run's stopping point (5.4).
 Training may start before the build ends. Once `data/shards/progress.json` lists 230 or more shards:
 
 ```bash
@@ -341,23 +345,32 @@ every 250 steps and keeps the last 20, and a full checkpoint every 15 minutes an
 asked to stop. When it reaches the pause step it leaves `PAUSED`, and queued links exit on their own.
 
 How the kinds share one run (`slurm/pretrain_chain.sbatch`, tested by `scripts/test_slurm_chain.sh`
-[11] to [30]): the run folder holds `LOCK/owner`, the job that trains, with its GPU count and the
-end of its time limit. A job that starts measures itself against the one in charge by what each
-can still give the run, GPUs times seconds left:
+[11] to [33]): the run folder holds `LOCK/owner`, the job that trains, with its GPU count, the
+end of its time limit and what one of its cards is worth. A job that starts measures itself
+against the one in charge by speed (cards times their worth) and by what each can still give the
+run (speed times seconds left):
 
-- it asks for the run when it can give half as much again, and at least 15 minutes per GPU more
-  (`MAXGPT_RENEW_GAIN`): the trainer in charge checkpoints (the same `STOP` file the time limit
-  uses), the newcomer waits up to 30 minutes and carries on from that checkpoint;
+- with at least the speed of the one in charge, it asks for the run when it can give half as
+  much again, and at least 15 minutes per GPU more (`MAXGPT_RENEW_GAIN`): the trainer in charge
+  checkpoints (the same `STOP` file the time limit uses), the newcomer waits up to 30 minutes
+  and carries on from that checkpoint;
+- with less speed it never asks, however much longer it could go on. When the one in charge ends
+  within half an hour (`MAXGPT_WAIT_END`) it stays, signs `WAITING`, and has the run the moment
+  that job has finished by itself;
 - otherwise it exits at once and queues itself again for the moment a link like it would be of
-  use, six hours at the latest.
+  use (for a slower link, half an hour before the faster one's time ends), six hours at the latest.
 
-So a two-day link takes over from a 55-minute one, a four-card link from a one-card link, and a
-link of the same kind renews the run once the one in charge is a third of the way through its
-limit. A job that does not know its limit (outside Slurm) falls back to "the bigger job wins".
+So a two-day link takes over from a 55-minute one of no more speed, a four-card link from a
+one-card link, a link of the same kind renews the run once the one in charge is a third of the
+way through its limit, and four Intel cards never cut short the last hours of eight. (Until
+4 Dec the second rule did not exist, and a fresh slower link could have done exactly that.) A
+job that does not know its limit (outside Slurm) falls back to "the bigger job wins".
 
 Before a job asks a working trainer to stop, it shows that it can train. `MAXGPT_PREFLIGHT` (set
 in `slurm/env.sh` to `python scripts/gpu_preflight.py --min-free-gb 60`, 40 on the Intel cards)
-must pass: every card answers within two minutes and is empty. And with `MAXGPT_DRYRUN_STEPS=2` a job with several cards first runs the
+must pass: every card answers within two minutes and is empty. The same check runs before a job
+trains a run it found free, and before a job stays to wait for one: a card that hangs would
+otherwise hold the run until the watchdog. And with `MAXGPT_DRYRUN_STEPS=2` a job with several cards first runs the
 trainer for two steps in a folder of its own, unless a job of its size has trained this run
 before (`RAN.g<GPUs>` in the run folder). A trial that fails leaves `TRIAL_FAILED.g<GPUs>` and
 the job leaves (exit 8); the trainer in charge never notices. A job that did take the run over
@@ -387,6 +400,18 @@ a run unless it is told where it stops (`MAXGPT_PAUSE_AT_STEP=...` in front, or 
 The pause step is also what keeps the run inside the data that exists: the loader starts over at
 the first shard when it runs out, so never set it past the tokens in `data/shards_train`
 (35.2B on 1 Dec: step 33,376 is 35.0B).
+
+**Moving the pause step of a run that is under way.** Every link hands its own setting on to its
+successors, so the queue alone would keep the old step for ever. A file does it instead:
+
+```bash
+echo 76293 > runs/pretrain/PAUSE_AT      # a step (76,293 is 80.0B tokens), or the word: none
+touch runs/pretrain/STOP                 # the link that is training keeps the step it started with: end it cleanly
+```
+
+Every link that starts from then on reads `PAUSE_AT` in place of its own setting; the link that
+was stopped queues its successor and wakes the others, and whichever starts first carries on
+from the checkpoint. A file that holds neither a step nor `none` is reported and not obeyed.
 
 **Getting in line before the settings are final.** A file named `HOLD` in the run folder keeps
 every link from training: a link that starts while it is there leaves at once and queues itself
@@ -448,8 +473,8 @@ python -c "import torch,sys; c=torch.load(sys.argv[1],map_location='cpu',weights
 ```
 
 **5.7 After the presentation.** `python scripts/branch_run.py --from runs/pretrain/checkpoints/milestone_00019072.pt --to x --config configs/ultra_h100_demo25.yaml --verify-only`
-proves the checkpoint is unchanged. Delete `runs/pretrain/PAUSED` and submit links without
-`MAXGPT_PAUSE_AT_STEP`.
+proves the checkpoint is unchanged. Put the new stopping point (or `none`) in
+`runs/pretrain/PAUSE_AT`, delete `runs/pretrain/PAUSED`, and queue links again.
 
 ## 6. Dates
 
