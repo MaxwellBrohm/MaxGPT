@@ -27,6 +27,13 @@ and `runs/pretrain/PAUSE_AT` holds `none`: a link that starts from now on trains
 the run, which reads 92.2B tokens of the one stream and 7.8B of the other. The nodes no link may
 be given are set in the cluster's `slurm/env.sh` from now on (5.4): two links that queued
 themselves again that afternoon had lost ac024 from their lists.
+**4 Dec, 15:30 CST.** The exchange of the gradient is now proven exact, value for value, on an
+eight-card and on a four-card node, in one piece and in 25 MB pieces (`scripts/exchange_check.py`;
+field notes, section 11). The one-piece setting stays off until the two-card nodes are checked as
+well. A second eight-card node, ac068, has a card that cannot be reached (not from our jobs): it
+is on the list in `slurm/env.sh` with ac024 and ac089, which leaves ac028 and ac032 for an
+eight-card link. Two whole four-card nodes as one group of eight are being measured (their cards
+exchange a gradient about fifty times faster than an eight-card node's).
 Before that: access works, the sources are downloaded (476 GB), the tokenizer, the proxy shards
 and the chat data are built, and the first 35.3B tokens of the long run's shards exist (353
 shards; the build was stopped there on purpose, see 5.1). Four of the eleven proxy runs finished
@@ -349,7 +356,7 @@ what starts on a busy day (2a); the two-day and multi-card links are in line for
 The same run on the Intel cards (2d), which is where it trains since 4 Dec:
 
 ```bash
-export MAXGPT_EXCLUDE=ac089,ac024   # nodes to keep off: a card of ac089 hung on 4 Dec, a card of ac024 was lost the same day
+export MAXGPT_EXCLUDE=ac089,ac024,ac068   # nodes to keep off: a card of ac089 hangs, ac024 and ac068 each have one that is gone (4 Dec)
 bash slurm/aces/queue_run.sh --no-pause --pvc -A $A 8 4@1-00:00:00 2@12:00:00 1@6:00:00
 ```
 

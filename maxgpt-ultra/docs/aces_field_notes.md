@@ -340,6 +340,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | A cost table said eight Intel cards cost 780 SU per billion tokens. The figure multiplied the one-card speed by eight and was written before eight cards were measured. The real figure is 1,290. | a wrong answer to the project's owner, corrected the next day | A number computed from a model of the system is labelled as such until the measurement exists, and replaced when it does. |
 | To speed up the exchange between cards, a oneCCL setting that makes the cards read each other's memory was tried on a shared node (`CCL_SYCL_FORCE_PCIE=1`). One card was lost and stayed lost, for everyone. | one GPU of a shared node out of service, and a report to the help desk | On shared hardware, try only what the vendor documents for that hardware. A "force" switch found in a library's source is not that. |
 | The check before training passed a node that showed seven of its eight cards. | none (found by hand the same hour) | A check counts what it expects. Testing only what it can see is not enough. |
+| A faster setting for the exchange between cards went into the run's config on the strength of three sampled values per card and "the same loss at step 6". At step 6 the learning rate is a few millionths: that loss would have come out the same with half the gradient missing. A test on two nodes then got a wrong value from an exchange of the same size. | none (switched off before any job used it; proven value for value the same afternoon) | Before trusting a check, ask what it would have shown had the thing been broken. Then break the thing on purpose and look. |
 | The node with the lost card was added to the waiting jobs with `scontrol update ... ExcNodeList`. Two of them started that afternoon, saw the run in better hands and queued themselves again from their own environment, which did not have it. | none (seen 45 minutes later, before a job landed there) | A setting that must outlive a job goes in the file every job reads at its start (`slurm/env.sh`). What is written into one job dies with that job. After changing a waiting job, look at the next job it queues. |
 
 ## 9. What can be copied from this repository
@@ -377,7 +378,9 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 - Several Intel cards in one job pay for every optimizer step with an exchange through host
   memory: about one second per GB of gradient on eight cards (section 11). A small model has a
   small gradient, but it also has short steps, so measure before believing a card count.
-- Keep an array off the nodes with a known bad card (`--exclude=ac089,ac024` on 4 Dec 2026;
+- For a job of several cards the four-card nodes are the ones to want: their cards exchange a
+  4 GB buffer in under a tenth of a second, the eight-card nodes need almost five (section 11).
+- Keep an array off the nodes with a known bad card (`--exclude=ac089,ac024,ac068` on 4 Dec 2026;
   section 11 says how each was found). A faulty node is idle more often than the others, so
   short jobs are sent to it first, and a check of the card at the start of every job
   (`scripts/gpu_preflight.py`, two seconds) turns a hung or missing card into a clean failure.
@@ -394,7 +397,7 @@ and 515 GB. Ask with `-p pvc --gres=gpu:pvc:N`. One user may hold 20 of these ca
 
 | Cards per node | Nodes on 4 Dec |
 |---|---|
-| 8 | ac024, ac028, ac032, ac068 |
+| 8 | ac024, ac028, ac032, ac068 (on the evening of 4 Dec only ac028 and ac032 had all eight cards usable: "A card can be gone", below) |
 | 6 | ac079 |
 | 4 | ac012, ac013, ac025, ac034, ac039, ac078, ac081, ac085, ac089, ac099, ac101, ac102 (ac010 drained, ac011 reserved) |
 | 2 | ac082, ac083, ac086, ac087, ac094, ac095, ac097, ac100 (ac103 reserved) |
@@ -509,6 +512,35 @@ had finished (the probe did not wait for the card before reading), whether 25 MB
 right over their whole length across nodes, and how fast the trainer is on two nodes. The
 trainer was not run: the job script started it only for a transport that passed the probe.
 
+**Is the exchange exact? On one node, yes, value for value** (`scripts/exchange_check.py`, 4 Dec,
+15:11 to 15:21 CST). Every process fills its buffer with whole numbers that depend on the
+position and on the process, the buffers are all-reduced, and every value of the result is
+compared with the sum it has to be, three times: at once when the call returns, after waiting
+for the card, and two seconds later.
+
+| Node | The gradient in one piece (1,093,434,943 values, 4,171 MB) | The same as 167 pieces of 25 MB | One piece just under and over 2 GiB and 4 GiB |
+|---|---|---|---|
+| eight cards (ac032) | every value right on all 8 processes, 3 passes; the call returns after 4.7 to 4.9 s | every value right, 3 passes; 4.6 to 5.3 s | every value right, 2 passes each |
+| four cards (ac081) | every value right on all 4, 3 passes; the call returns at once (0.00 s) | every value right, 3 passes | every value right, 2 passes each |
+
+- The check was shown to see what it is there for, on the eight-card node at full size: with one
+  process's buffer corrupted on purpose in its last thousandth (values 1,092,341,509 to
+  1,093,434,942, beyond the 4 GiB mark), in its middle and at its head, all eight processes
+  reported the damage with exactly those positions, at all three readings.
+- On a four-card node the call returns before the cards have finished, and what is read from the
+  buffer right afterwards is still right: the reading waits for the exchange. So the 0.085
+  seconds of the two-node test (call plus two values read) is the cost of the exchange there.
+- This is the proof the one-piece setting lacked. Two-card nodes are not checked yet (the job is
+  queued), and across nodes nothing is proven.
+- What did not work in getting here. The first control at full size on a four-card node proved
+  nothing: its job had been sent out with an empty node list (the submit script took the list
+  from `sinfo`, and `sinfo` returned nothing at that moment; `sbatch --exclude=,ac089,ac024` is
+  accepted without a word), it landed on four cards of a shared eight-card node, the program
+  crashed at its first line, and the job script counted the crash's exit code 1 as "the check
+  saw the corruption". Two rules: a list built from a command's output is tested for being
+  empty before it is used (`queue_run.sh` does; the one-off copy did not), and a control passes
+  on the line that names the damage, never on an exit code a crash gives too.
+
 **Cost.** 30.56 SU per card-hour plus `max(cores, memory / 5.08 GB)`. With what the links ask for
 (32 GB plus 24 GB per card; one core per card, sixteen cores for eight cards):
 
@@ -590,6 +622,12 @@ ready", exit code 0), and a job of eight processes would have died at its eighth
 `--expect` overrides the count. The card did not come back by itself. The node needs the
 site's staff, so tell them, and keep the run's links off the node until they have
 (`MAXGPT_EXCLUDE`, and `scontrol update JobId=<id> ExcNodeList=...` for jobs already queued).
+The stray control job above found a second one the same afternoon, on ac068: a job given six of
+its eight cards could reach five, and with `ZE_AFFINITY_MASK=0` no device was listed (the kernel
+showed all eight). That card had been usable the night before (a two-card job with cards 0 and 1
+saw both), and no job of ours had used the node's cards in between. Of the four eight-card
+nodes, two were left with eight usable cards. A check of the cards at the start of every job is
+what turns such a node from a mystery into one line in a log.
 
 **A faulty node is the one the scheduler offers first.** Jobs die on it at once or stay away, so
 it sits idle while the good nodes are busy. Two and a half hours after the card was lost, ac024
