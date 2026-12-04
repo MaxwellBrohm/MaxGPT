@@ -11,6 +11,13 @@ The H100s never gave it a slot: from 1 Dec 16:25 CST on, no H100 job of ours sta
 has the reasons). On 3 Dec the trainer was ported to the cluster's other GPUs, the Intel Data
 Center GPU Max 1100 cards of the `pvc` partition (section 2d), where a job starts within minutes.
 The H100 links stay queued; the run goes to whichever job can train it best (5.4).
+**4 Dec, afternoon.** Measured where a step's time goes on eight Intel cards: the exchange of the
+gradient takes 4.6 of 16.4 seconds, because the cards have no link to each other and everything
+goes through host memory (`docs/aces_field_notes.md`, section 11). One DDP bucket for the whole
+gradient is 6.6% faster and is in `configs/ultra_pvc.yaml`; a link uses it from its next start.
+A test with a oneCCL setting that lets the cards read each other's memory cost node ac024 one of
+its cards: reported to the help desk, the setting is not to be used, new links keep off ac024, and
+the card check now fails a node that shows fewer cards than the job was given.
 Before that: access works, the sources are downloaded (476 GB), the tokenizer, the proxy shards
 and the chat data are built, and the first 35.3B tokens of the long run's shards exist (353
 shards; the build was stopped there on purpose, see 5.1). Four of the eleven proxy runs finished
@@ -328,7 +335,7 @@ what starts on a busy day (2a); the two-day and multi-card links are in line for
 The same run on the Intel cards (2d), which is where it trains since 4 Dec:
 
 ```bash
-export MAXGPT_EXCLUDE=ac089      # nodes to keep off: the first card of ac089 hung on 4 Dec
+export MAXGPT_EXCLUDE=ac089,ac024   # nodes to keep off: a card of ac089 hung on 4 Dec, a card of ac024 was lost the same day
 MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh --pvc -A $A 8 4@1-00:00:00 2@12:00:00 1@6:00:00
 ```
 

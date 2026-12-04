@@ -326,6 +326,9 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | Eight Intel cards were first tried with eight cores and ran at half speed; with a single test it would have read as "eight cards do not scale". | none (caught) | Vary one thing at a time: cores first, then library settings, then the model's own knobs. |
 | The rule "the run goes to the job that can give it the most GPU-time" let a slower job with a long limit take the run from a faster one near the faster one's end. With one kind of card that never mattered; with two kinds of unequal speed it would have cost hours at half speed every two days. | none (found by working the rule through by hand before it could happen) | When a rule gets a new kind of input, replay its cases with the new numbers. A rule about hand-overs needs speed in it, not only capacity. |
 | On one node the first card hung on every operation. The trainer sat in its first exchange between cards at 100% CPU and logged nothing; the check that runs before a take-over had no time limit and would have hung as well. | 40 minutes of a four-card test | Every check of a device has a time limit of its own (`scripts/gpu_preflight.py --timeout`), and names the device it was waiting for. |
+| A cost table said eight Intel cards cost 780 SU per billion tokens. The figure multiplied the one-card speed by eight and was written before eight cards were measured. The real figure is 1,290. | a wrong answer to the project's owner, corrected the next day | A number computed from a model of the system is labelled as such until the measurement exists, and replaced when it does. |
+| To speed up the exchange between cards, a oneCCL setting that makes the cards read each other's memory was tried on a shared node (`CCL_SYCL_FORCE_PCIE=1`). One card was lost and stayed lost, for everyone. | one GPU of a shared node out of service, and a report to the help desk | On shared hardware, try only what the vendor documents for that hardware. A "force" switch found in a library's source is not that. |
+| The check before training passed a node that showed seven of its eight cards. | none (found by hand the same hour) | A check counts what it expects. Testing only what it can see is not enough. |
 
 ## 9. What can be copied from this repository
 
@@ -335,7 +338,8 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | `slurm/aces/env.example.sh` | modules, proxy, environment, caches on scratch, the shared compile cache |
 | `slurm/pretrain_chain.sbatch` | a resumable training job: clean stop before the time limit, one trainer per run folder (lock), the run goes to the job that can train it for longer without ever going to a slower one early (speed times time left: a two-day job takes over from a one-hour job of no more speed, a four-card job from a one-card job, and a slower job stays for a faster one's own end instead of asking), cards of unequal kinds counted by a worth per card, a check of the cards before any training start, a trial run before a take-over, a watchdog, a `HOLD` file, and links that queue their own successors |
 | `slurm/aces/queue_run.sh` | queue links of several sizes and lengths (`1@0:55:00 1 2 4`) with 2 cores per card, each kind under its own job name; refuses to queue a run with no stopping point |
-| `scripts/gpu_preflight.py` | one line per card (NVIDIA or Intel): free memory and a small computation, exit 1 at the first card that fails or after two minutes without an answer |
+| `scripts/gpu_preflight.py` | one line per card (NVIDIA or Intel): free memory and a small computation, exit 1 at the first card that fails, after two minutes without an answer, or when fewer cards are visible than the job was given |
+| `scripts/exchange_bench.py`, `scripts/host_copy_bench.py` | Intel cards: what the exchange of a gradient costs by itself, and how fast a buffer moves between a card and host memory with one card and with all of them copying |
 | `scripts/ddp_probe.py` | does multi-card training work on this machine: collectives of several sizes and a small DDP backward, in under a minute |
 | `scripts/device_probe.py` | tokens per second and peak memory of the real model on one card of any kind, without data or optimizer |
 | `configs/ultra_pvc.yaml`, `slurm/aces/queue_run.sh --pvc` | the same run on the Intel cards: half the micro-batch, twice the accumulation, links kept on whole nodes |
@@ -358,6 +362,9 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 - For small models the Intel cards (section 11) are the obvious first choice: 48 GB, a third of
   an H100 each, and a one-card job starts within a minute instead of within hours. Use one card
   per experiment; nothing in section 11 about several cards applies then.
+- Several Intel cards in one job pay for every optimizer step with an exchange through host
+  memory: about one second per GB of gradient on eight cards (section 11). A small model has a
+  small gradient, but it also has short steps, so measure before believing a card count.
 
 ## 11. The Intel GPU nodes (the `pvc` partition)
 
@@ -401,12 +408,16 @@ out of memory), through the real trainer, tokens per second:
   take turns.
 - Forward and backward alone (no optimizer, no data) is 13,300 on one card, so the trainer's own
   work costs 3%.
-- Per step of 1,048,576 tokens the cards compute for 79 seconds divided by their number, and a
-  job of several cards adds 3.5 to 5.5 seconds for the exchange of gradients and the optimizer.
-  That fixed part is why eight cards give 64% each.
-- What did not change the speed: `CCL_YIELD`, `CCL_SPIN_COUNT`, `CCL_WORKER_OFFLOAD`, more cores
-  than the table says, and DDP's bucket size from 25 to 1,000 MB (one 5 GB bucket for the whole
-  gradient: 5% faster on eight cards, not adopted yet).
+- Where a step goes on eight cards (16.4 seconds; one time line per process and step, 4 Dec): 16
+  micro-steps of 0.69 seconds, 4.6 seconds for the exchange of the gradient, 0.7 for the
+  optimizer and 0.02 for clipping. The exchange is the part that does not shrink with more
+  cards. It grows (the table after this list).
+- With one DDP bucket for the whole gradient (`ddp_bucket_mb: whole` in the config, in
+  `configs/ultra_pvc.yaml` since 4 Dec) a micro-step takes 0.63 seconds and the step 15.4: 68,100
+  tokens per second against 63,900 with the same loss, measured twice. PyTorch's 25 MB buckets
+  and every size up to 1,000 MB are the slow case. Not measured on two or four cards.
+- What did not change the speed: `CCL_YIELD`, `CCL_SPIN_COUNT`, `CCL_WORKER_OFFLOAD` and more
+  cores than the table says.
 - An evaluation (655,360 tokens in fp32 on the first card) takes about a minute and a half, and
   the benchmark pass (5,000 multiple-choice items, bf16, uncompiled) 98 seconds. Both run on the
   first card while the others wait, and both are far inside the 45 minutes of silence after
@@ -414,6 +425,44 @@ out of memory), through the real trainer, tokens per second:
   gets there: it is a two-minute job.
 - A checkpoint of this model is 9.15 GB and is written and read back on one, two, four and eight
   cards; a run started on four cards and a run started on eight log the same loss to five digits.
+
+**The gradient exchange, by itself** (an all-reduce of 1,093.4M float32 values, 4.2 GB, on
+buffers that stay allocated; `scripts/exchange_bench.py`, 4 Dec, two nodes):
+
+| Cards | One 4.2 GB buffer | 167 buffers of 25 MB |
+|---|---|---|
+| 2 | 2.5 s | 2.0 s |
+| 4 | 4.3 s | 3.8 s |
+| 8 | 4.6 s on one node, 5.9 s on another | 4.5 s, 5.9 s |
+
+- The cards of a node have no link to each other. oneCCL says so when it starts ("topology
+  recognition shows PCIe connection between devices"; at debug level "no connection between
+  vertices") and falls back to the host: it copies every card's buffer to host memory, runs a
+  ring all-reduce between the processes over its own transport (libfabric, provider `tcp`) and
+  copies the sum back.
+- All eight cards of a node hang off one PCIe uplink: `readlink -f
+  /sys/class/drm/card<N>/device` shows the same chain of bridges for every card. A 4.2 GB copy
+  from one card to host memory takes 0.10 seconds alone and 0.8 when all eight copy at once;
+  back to the card it is 0.24 alone and 1.2 to 1.9 with eight (`scripts/host_copy_bench.py`).
+  So about half of the exchange is the two copies, and no setting can touch that half.
+- Host-side settings that made no difference (within 5%): `CCL_ATL_SHM=1`,
+  `CCL_STAGING_BUFFER=usm` or `regular`, `CCL_ALLREDUCE=rabenseifner`, `nreduce` or `2d`.
+  Worse: `recursive_doubling` (7.9 s), two oneCCL workers per process with 25 MB buffers (17 s),
+  `CCL_ATL_SHM=1` together with two workers. `FI_PROVIDER=shm` is refused. A little better, for
+  one large buffer only: `double_tree` and two workers per process (4.1 s).
+- An exchange written for this layout (every process copies its gradient into shared host
+  memory, sums an eighth of all eight, and copies the sum back) should take about 2.7 seconds:
+  0.8 up, 0.3 to sum, 1.5 down. That would be 13% more tokens per second. Not built.
+- The library's own list of settings is the place to look: `CCL_LOG_LEVEL=info` prints every
+  setting with its value when a process starts, `CCL_LOG_LEVEL=debug` names the algorithm each
+  collective took, and `strings` on `libccl.so.1` in the environment's `lib/` lists all 313
+  names. The source is public (`src/common/env/` in the oneCCL repository).
+- **Do not make the cards read each other's memory.** `CCL_SYCL_FORCE_PCIE=1` switches oneCCL
+  to the code it has for consumer cards. The 4.2 GB exchange then took 0.37 seconds, three
+  times, with the right values at the three places checked. Seconds later, at the next
+  allocation, one card answered `UR_RESULT_ERROR_DEVICE_LOST` and stayed gone ("A card can be
+  gone", below). The setting is not meant for these cards, and a shared node is no place to
+  find out which others are not.
 
 **Cost.** 30.56 SU per card-hour plus `max(cores, memory / 5.08 GB)`. With what the links ask for
 (32 GB plus 24 GB per card; one core per card, sixteen cores for eight cards):
@@ -442,7 +491,18 @@ seconds each, eight two-card jobs within a minute. A job of several cards has to
 node (next paragraph): eleven four-card jobs started within 30 seconds, three more submitted
 together after midnight waited 24 to 38 minutes, and three eight-card jobs waited 1, 7 and 53
 minutes. Other people's one-card jobs are spread over the nodes (one user ran 20 of them at a
-time), and CPU jobs fill the cores of some. Daytime is not measured yet.
+time), and CPU jobs fill the cores of some.
+
+By day (Friday 4 Dec, 11:20 to 12:10 CST) five eight-card jobs in a row started within seconds:
+the eight-card nodes are in no other partition, so only Intel-GPU jobs can sit on them. Then
+another user's one-card jobs with eight-hour limits landed on the last free one, and the next
+eight-card job was told eight hours. Whole four-card nodes were scarce all day: they are in the
+`cpu` partition as well, so CPU jobs fill their cores, and one-card jobs sit on the rest (a job
+asking for two whole ones was estimated at three hours, then at nine). A run that needs a whole
+node keeps its place only while it holds the node: do not stop a working eight-card job to
+change a setting unless another whole node is free at that moment. And one user may hold 20
+Intel cards at a time, tests included: beside an eight-card run there is room for one more
+eight-card job, not two.
 
 **What it took to train on several cards** (`train/dist.py`, `cfg.py`, `slurm/aces/queue_run.sh`):
 
@@ -474,6 +534,17 @@ minute and works on the compute nodes) ended in `urEventWait`, and
 `ZE_AFFINITY_MASK=<card> python scripts/gpu_preflight.py` run once per card found the one.
 `gpu_preflight.py` now fails after two minutes without an answer and names the card, and
 `MAXGPT_EXCLUDE=<node>` keeps the links of a run off a node.
+
+**A card can be gone.** After the device was lost on ac024 (above), every later job on that
+node saw seven cards: `torch.xpu.device_count()` said 7, `ZE_AFFINITY_MASK=4` showed no card at
+all, and the kernel still listed all eight with the `i915` driver. Slurm went on offering the
+node as eight cards. The seven were healthy, so the check before training passed ("7 card(s)
+ready", exit code 0), and a job of eight processes would have died at its eighth.
+`gpu_preflight.py` now counts: fewer cards visible than the job was given (its own
+`ZE_AFFINITY_MASK` or `CUDA_VISIBLE_DEVICES`, else `SLURM_GPUS_ON_NODE`) fails the check, and
+`--expect` overrides the count. The card did not come back by itself. The node needs the
+site's staff, so tell them, and keep the run's links off the node until they have
+(`MAXGPT_EXCLUDE`, and `scontrol update JobId=<id> ExcNodeList=...` for jobs already queued).
 
 **Looking at the cards without any vendor tool.** `xpumcli` is installed, but two files are
 enough: `/sys/class/drm/card<N>/gt_act_freq_mhz` is 0 while a card idles, and
