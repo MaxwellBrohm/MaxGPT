@@ -1,6 +1,6 @@
 # TAMU ACES field notes (H100s)
 
-Everything learned while putting MaxGPT-Ultra on TAMU ACES, 30 Nov to 2 Dec 2026, written so the
+Everything learned while putting MaxGPT-Ultra on TAMU ACES, from 30 Nov 2026 on, written so the
 next project on this cluster (MaxGPT-Planck, or anything else) does not have to find it out again.
 Each line is something that was measured or that happened; where it was only read in the site's
 documentation, or is still unproven, the line says so. Account numbers, user names and paths that
@@ -17,8 +17,8 @@ Keep this file current: add a dated line whenever something new is measured or b
 5. Run the CPU tests on the login node. It is free and catches most setup mistakes.
 6. Measure before planning: one 30 to 60 minute one-GPU job that prints the driver, runs the real
    model for a few steps and logs tokens per second and peak memory (section 7 shows how).
-7. Read section 5 before choosing job sizes. On this cluster the queue, not the hardware, sets
-   the schedule.
+7. Read section 5 before choosing job sizes and time limits. On this cluster the queue, not the
+   hardware, sets the schedule, and a job of an hour starts on days when a job of a day does not.
 8. Give every job its own stop conditions (section 8). Nothing that watches from a laptop counts.
 
 ## 1. Access
@@ -127,17 +127,104 @@ them submitted in batches of 15 to 39 one-card jobs. Waiting does not close that
 3,600 points a day. A class's exchange of credits into ACES, submitted 2 Dec, had posted by the
 evening of 3 Dec.
 
+**Short jobs start when nothing else does (measured 3 Dec).** In those same 52 hours 714 H100 jobs
+did start. 143 of them belonged to accounts at or below our priority (130,000 to 138,000, one at
+82,000), and every one of those had a time limit of two hours or less:
+
+| Limit of a low-priority one-card job | Started in 52 h | Median wait |
+|---|---|---|
+| 20 minutes or less | 105 | 2.8 h |
+| 21 to 60 minutes (almost all 55) | 35 | 13.7 h |
+| 61 minutes to 2 hours | 2 | 7.8 h |
+| over 2 hours (ours: 8 h, 24 h, 48 h) | 0 | |
+
+Middle-priority accounts (224,000 to 240,000) started jobs of 4 and 8 hours after 5 to 6 hours,
+and high ones started two-day jobs within about 20 minutes. On the three quieter days before (28
+to 30 Nov, the end of a holiday weekend), low-priority accounts also got jobs of 70 to 300 minutes
+and of one and two days started: 150 to 280 low-priority starts a day against 16 to 122 on the
+tight days. The openings that 55-minute jobs of those accounts got in the 52 hours (34 of them)
+would have carried one job of ours at a time through about a fifth of that time, had it been
+ahead of them in line. None of it was used, because every job we had queued was long.
+
 **Why.** The backfill scheduler plans one day ahead (`bf_window` is the default) while jobs may
 run two, so a long multi-card job gets a reserved start only at the very top of the queue.
 Otherwise each card that frees up goes to one of the couple of hundred one-card jobs waiting.
+A job is started out of turn only when it will have ended before the jobs ahead of it are due
+(the plan is made in 10-minute steps, `bf_resolution=600`), so the shorter the limit, the more
+gaps it fits. `SchedulerParameters` also has `bf_max_job_user=30`: backfill looks at no more than
+30 waiting jobs per user.
 
-**Priority** is `500,000 x fair share + age (149 points an hour, 100,000 after 28 days) + small
-terms` (more cards or cores add a few hundred points). Fair share is a rank over all 3,300 users
+**A card can be stranded by cores.** On 2 to 3 Dec one node with 7 cards ran six one-card jobs
+that each asked for 16 cores: 96 of 96 cores taken, and the seventh card sat unused for a day
+(`scontrol show node <node>` shows `CPUAlloc`, and `AllocTRES` against `CfgTRES`). A job that asks
+for few cores and little memory fits where others cannot; a job that asks for many can lock a card
+away from everyone.
+
+**Limits per user** (QOS `normal`, the only one an ACCESS account gets; `sacctmgr show qos`): 10
+H100s, 2 A30s, 1,000 cores in use at once, 40 running jobs, 90 submitted. No QOS adds priority
+(its weight is 0), so there is nothing to ask for at submit time.
+
+**Priority** is `500,000 x fair share + age (149 points an hour, 100,000 after 28 days) + 10,000
+for the partition + small terms` (job size about 220 to 235 points for 2 to 8 cores, about 180
+per GPU; `sprio -u $USER` lists the parts). Fair share is a rank over all 3,300 users
 by recent use, half-life 14 days, and the use that counts is **CPU-seconds only**: Slurm's
 `billing` here equals the core count; GPUs and memory do not enter. A small new account falls
 fast: 1,070 CPU-hours (one 96-core node for 11 hours) took us from 1.0 to 0.24, which was 17th
 of 162 eligible jobs; the table from `sshare` put 1.5 times that use at about 0.15, near 115th.
-Users a few hundred points apart are separated by dozens of jobs.
+Users a few hundred points apart are separated by dozens of jobs. A fresh job of ours enters
+at about 131,400.
+
+**Fair share is a cliff, not a slope (measured 3 Dec).** Every account has the same share (1 of
+896), so an account's place is simply its decayed core-hours, least first, and a user's factor
+is the fraction of all 3,351 users who sit in accounts that have used more. 2,222 users have
+used nothing. From `sshare -a` on 3 Dec (accounts are the lines with no user; `RawUsage` is
+decayed core-seconds):
+
+| Account's decayed use (core-hours) | Fair share | Priority of a new job |
+|---|---|---|
+| about 100 | 0.54 | about 282,000 |
+| about 250 | 0.49 | about 255,000 |
+| about 830 | 0.42 | about 222,000 |
+| 865: one account with 541 users | | |
+| 980 to 1,240 (ours was 1,116) | 0.23 to 0.25 | 126,000 to 135,000 |
+| about 1,700 | 0.15 | about 85,000 |
+| about 4,200 | 0.12 | about 68,000 |
+
+One account with 541 users sat at 865 core-hours. An account just under it outranks 541 more
+users than an account just over it: 0.42 against 0.24, which on this cluster is the difference
+between jobs of 4 to 8 hours starting after about 5 hours and nothing over an hour starting at
+all. That account's use was steady (it added about as much as it lost to decay). Use decays by
+4.8% a day, so from 1,116 core-hours it takes about 5 days without new use to get under 865,
+and every core-hour used in that time adds about half an hour to the wait. The numbers will
+have moved by the time anyone reads this; the shape will not. Find the cliff before spending:
+
+```bash
+sshare -a -P -n -o Account,User,RawUsage,FairShare | awk -F'|' '$2=="" {print $3/3600, $1}' | sort -n   # accounts by core-hours
+sshare -a -P -n -o Account,User | awk -F'|' '$2!="" {n[$1]++} END {for (a in n) if (n[a] > 50) print n[a], a}'   # the big ones
+```
+
+What this means in practice: the whole budget above that cliff was about 850 core-hours of
+14-day use, which one 96-core node spends in nine hours (our data build spent 1,223). A one-card
+training job with 2 cores burns 48 core-hours a day, more than an account at 865 loses to decay
+(42 a day), so it cannot both train around the clock and stay above the cliff; with 1 core per
+card (24 a day) it can.
+
+**Ask for the cores a job uses, and check afterwards.** Usage is billed on the cores a job
+holds, not the ones it keeps busy. `sacct -j <job> -o Elapsed,AllocCPUS,TotalCPU,CPUTimeRAW` shows
+both. Ours, read on 3 Dec:
+
+| Job | Cores held | Cores busy on average | Billed core-hours |
+|---|---|---|---|
+| data build, 35B tokens in 4 h | 96 | 6.7 (27 CPU-hours in all) | 388 |
+| the first data job, which hung after its downloads | 96 | 0.04 | 835 |
+| proxy training run, 6 h | 2 | 1.0 | 12 |
+| speed test of the real model, 40 min | 4 | 1.2 | 2.7 |
+
+The data build is one Python process that reads, mixes and packs on a single thread and hands
+only the tokenizing to the other cores, so 96 cores bought almost nothing over 8: the same
+build on 8 cores would have been billed about 100 core-hours instead of 1,223, and the account
+would never have crossed the cliff. A training process keeps about one core busy (half of it
+in the driver, waiting on the card).
 
 **The scheduler's own estimates are not predictions.** `sbatch --test-only` said a four-card job
 would start in 6.5 hours and a one-card job in two days; the opposite happened. `squeue --start`
@@ -146,11 +233,17 @@ for one job moved between 5 PM, 2 AM and 5 AM during one afternoon; the job star
 **What follows.**
 
 - Do CPU-heavy work (tokenizing, preprocessing) only as far as needed, and know that it pushes
-  every later job back. Do it after the GPU jobs are queued if the order allows.
-- Ask for 2 cores per card. A training process with memory-mapped data ran exactly as fast on 2
-  cores as on 4 (41,900 against 42,000 tokens per second).
-- Anything that must start soon goes in as one-card jobs. Short limits help: the cluster starts
-  dozens of one-card jobs with limits under an hour, every hour.
+  every later job back, possibly over a cliff (above). Do it somewhere else if there is a
+  somewhere else.
+- Ask for as few cores per card as the job runs well on. A training process with memory-mapped
+  data ran exactly as fast on 2 cores as on 4 (41,900 against 42,000 tokens per second); 1 core
+  is being tried (4 Dec).
+- Anything that must start soon goes in as one-card jobs with a limit of an hour or less. When
+  nothing of yours starts, read what did start, by priority and time limit, before waiting longer:
+  `sacct -a -r gpu -S <date> -X -n -P -o User,ReqTRES,Timelimit,Priority,Submit,Start,State`.
+- A long run should be able to live on short jobs: checkpoint, stop cleanly before the limit,
+  resume in the next job, and let a longer job take over when one starts. `slurm/pretrain_chain.sbatch`
+  with `slurm/aces/queue_run.sh` does this (section 9).
 - Never plan a date around a four-card job. Queue it early and let a smaller job work meanwhile.
 - Packing four independent runs into one four-card job is the wrong idea here (it was planned on
   1 Dec from a `--test-only` estimate and dropped when the records were read).
@@ -175,9 +268,14 @@ for one job moved between 5 PM, 2 AM and 5 AM during one afternoon; the job star
   allowed (standard Slurm; not tried). `Nice` is how to order your own jobs when they will not
   all start together.
 - `--begin=now+6hours` parks a job; it is not in line until then.
-- `--dependency=singleton` runs one job of a given name at a time. A finished job answers
-  `squeue -j <id>` with "Invalid job id specified" about a minute after it ends; a controller
-  hiccup answers with "Socket timed out". Do not read the second as the first.
+- `--dependency=singleton` runs one job of a given name at a time, and here it also makes a job
+  wait for earlier jobs of that name that are still in the queue, not only for running ones (four
+  jobs of one name submitted together: the first was eligible, the other three showed
+  `Dependency`). A job that must be able to start while its predecessor runs cannot use it.
+- A finished job answers `squeue -j <id>` with "Invalid job id specified" about a minute after
+  it ends; a controller hiccup answers with "Socket timed out". Do not read the second as the first.
+- A job's environment has `SLURM_JOB_START_TIME` and `SLURM_JOB_END_TIME` (Unix time; Slurm
+  25.11), so a script knows its own deadline without asking the scheduler.
 - `--signal=B:USR1@900` sends USR1 to the batch shell 15 minutes before the limit. The shell must
   be the script itself (`exec bash real_script`), and `wait` returns early when the trap fires,
   so loop on it.
@@ -215,6 +313,8 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | A helper used a `sed` alternation that only GNU sed understands. | caught by a test | Shell that must run in two places is tested in both (bash 3.2, 5.3 and the cluster's 4.4). |
 | The data loader starts again at the first shard when the data runs out. | none yet | A run on a partly built dataset needs a stop step inside the built tokens. |
 | One source of a ten-source mix turned out to be in crawl-date order. | none | Sample each source at its start and far into it before building. |
+| For two days every job we had queued asked for 8 to 48 hours, and none started, while 143 jobs of an hour or less from accounts at or below our priority did. The records that show this were there on the first day. | two days of training | When nothing starts, look at what did start. Queue the shortest job that can make progress next to the long ones. |
+| The 96-core data build (1,223 core-hours) put the account 250 core-hours over a cliff in the fair-share order that nobody had looked for. It kept 7 of its 96 cores busy. | a week or more at a quarter of the fair share | Before any CPU job, list the accounts by use and find where the next big one sits (section 5). Size a job from a short trial (`sacct -o TotalCPU,CPUTimeRAW`), not from what the node has. |
 
 ## 9. What can be copied from this repository
 
@@ -222,8 +322,9 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 |---|---|
 | `slurm/aces/*.sbatch` | thin header scripts with the ACES resource lines; each `exec`s a generic script |
 | `slurm/aces/env.example.sh` | modules, proxy, environment, caches on scratch, the shared compile cache |
-| `slurm/pretrain_chain.sbatch` | a resumable training job: clean stop before the time limit, one trainer per run folder (lock), a bigger job takes over from a smaller one, a watchdog, a `HOLD` file, and links that queue their own successors |
-| `slurm/aces/queue_run.sh` | queue one link per job size with 2 cores per card; refuses to queue a run with no stopping point |
+| `slurm/pretrain_chain.sbatch` | a resumable training job: clean stop before the time limit, one trainer per run folder (lock), the run goes to the job that can train it for longer (GPUs times time left, so a two-day job takes over from a one-hour job and a four-card job from a one-card job), a check and a trial run before any take-over, a watchdog, a `HOLD` file, and links that queue their own successors |
+| `slurm/aces/queue_run.sh` | queue links of several sizes and lengths (`1@0:55:00 1 2 4`) with 2 cores per card, each kind under its own job name; refuses to queue a run with no stopping point |
+| `scripts/gpu_preflight.py` | one line per card: free memory and a small computation, exit 1 at the first card that fails |
 | `slurm/proxy_ab.sbatch` | an array of short one-card experiments with the same watchdog and a time limit on scoring |
 | `slurm/data_build.sbatch` | a resumable CPU build that two copies can never run at once |
 | `scripts/test_slurm_chain.sh`, `scripts/test_slurm_proxy.sh` | how to test job scripts without a cluster: stand-ins for the trainer, `squeue`, `sbatch` and `scontrol` |

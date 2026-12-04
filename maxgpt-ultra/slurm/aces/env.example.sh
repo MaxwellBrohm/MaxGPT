@@ -36,4 +36,13 @@ export PYTHONUNBUFFERED=1
 # torch.compile keeps its tuned kernels in the job's own /tmp by default, so every job would spend its first
 # 15 to 25 minutes tuning them again. On scratch (Lustre, mounted with flock) every job and rank shares one cache.
 export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$SCRATCH/maxgpt-inductor-cache}"
+# Before a job asks a working trainer to hand a run over (slurm/pretrain_chain.sbatch): every card of the job
+# must answer and be empty, and a job with several cards first runs the trainer for two steps in a folder of its
+# own, unless a job of its size has trained that run before.
+export MAXGPT_PREFLIGHT="${MAXGPT_PREFLIGHT:-python scripts/gpu_preflight.py --min-free-gb 60}"
+export MAXGPT_DRYRUN_STEPS="${MAXGPT_DRYRUN_STEPS:-2}"
+# Cores per card for the links slurm/aces/queue_run.sh queues (a link hands this on to its successors). A job's
+# place in the ACES queue is its account's core-hours and nothing else, and a training process keeps about one
+# core busy (docs/aces_field_notes.md, section 5).
+export MAXGPT_CORES_PER_GPU="${MAXGPT_CORES_PER_GPU:-1}"
 # If Hugging Face downloads stall behind the proxy, try:  export HF_HUB_DISABLE_XET=1

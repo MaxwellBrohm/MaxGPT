@@ -1,16 +1,19 @@
 # MaxGPT-Ultra on the class allocation (TAMU ACES)
 
-The plan of 30 Nov 2026: start the real 100B-token run on the class's H100 allocation, pause it at
-20B tokens, and show a chat-tuned copy of that checkpoint the week of 7 Dec. After the presentation
-the same run continues from the untouched checkpoint.
+The plan of 30 Nov 2026: start the real 100B-token run on the class's H100 allocation and show a
+chat-tuned copy of an early checkpoint (20B tokens if the queue allows) at the presentation, which
+is on Mon 14 Dec. The run itself goes on to 100B; 20B, 50B and 100B are the points that get
+compared.
 
-**Status, 1 Dec 2026, evening:** access works, the sources are downloaded (476 GB), the tokenizer,
+**Status, 3 Dec 2026, night:** access works, the sources are downloaded (476 GB), the tokenizer,
 the proxy shards and the chat data are built, and the first 35.3B tokens of the long run's shards
-exist (353 shards; the build was stopped there on purpose, see 5.1). The first GPU jobs started at
-15:42 CST after 5.5 hours in the queue: the one-card speed test is done (section 2b) and the proxy
-runs are going. The four-card launch test is still waiting, so training on more than one card is
-unproven on this cluster. The queue turned out to be the hard part; section 2a has the measurements
-and what they changed.
+exist (353 shards; the build was stopped there on purpose, see 5.1). Four of the eleven proxy runs
+finished on 1 Dec and set the learning rate (5.3). The real run has been in the queue since 2 Dec
+and has not trained a step: from 1 Dec 16:25 CST on, no job of ours started for more than two
+days. The job records show why, and what does start (section 2a): on 3 Dec the run was requeued
+as links of 55 minutes next to the two-day ones (5.4). Training on more than one card is still
+unproven on this cluster; a multi-card link now tries the trainer for two steps before it takes
+the run over. The queue is the hard part; section 2a has the measurements and what they changed.
 The code is tested on CPU (see "Tests" in `NAIRR.md`, plus the tests named below).
 
 ## 1. What the budget buys
@@ -20,11 +23,12 @@ The code is tested on CPU (see "Tests" in `NAIRR.md`, plus the tests named below
 | ACCESS credits to ACES service units | 1 credit = 8 SU, so 200,000 credits = 1,600,000 SU | ACCESS exchange calculator (rate 0.125) |
 | Charge per hour | 1 SU per core + 128 SU per H100; memory counts as cores (488 GB = 96 cores) | HPRC "AMS" page |
 | A 4x H100 job with 32 cores and 160 GB | 544 SU per hour (136 per GPU-hour) | from the two rows above |
-| On ACES today | 50,000 SU (6,250 credits, 3.1% of the class budget) | allocation page, to confirm with `myproject -m` |
+| On ACES | 850,000 SU since 3 Dec (50,000 at first, then 100,000 more credits exchanged on 2 Dec); 5,189 used by 3 Dec | `myproject -m` |
 
 | Share of the class budget | Credits | SU | H100-hours | Tokens at the measured 42,000 per second per GPU |
 |---|---|---|---|---|
-| What is on ACES now | 6,250 | 50,000 | 368 | about 56B |
+| On ACES at first (30 Nov) | 6,250 | 50,000 | 368 | about 56B |
+| On ACES since 3 Dec | 106,250 | 850,000 | 6,250 | about 945B |
 | 30% | 60,000 | 480,000 | 3,529 | about 530B |
 | 50% | 100,000 | 800,000 | 5,882 | about 890B |
 
@@ -40,8 +44,8 @@ The code is tested on CPU (see "Tests" in `NAIRR.md`, plus the tests named below
 | A decay branch of 5B tokens for the demo, if wanted | about 4,400 more |
 | Later: the rest of the data, and 20B to 100B tokens | about 72,000 more |
 
-The whole 100B run is about 89,000 SU, 5.5% of the class budget. The 50,000 SU on ACES today cover the
-presentation and about 20B more. Continuing to 100B needs the PI to exchange about 7,000 more credits to ACES.
+The whole 100B run is about 89,000 SU, 5.5% of the class budget, and since the exchange of 2 Dec
+the units for it are on ACES. Units are no longer what limits the run; the queue is.
 
 ## 2. Why the demo model is a branch
 
@@ -83,12 +87,36 @@ days). Slurm bills cores, not GPUs (`billing=` equals the core count). Our facto
 eligible jobs; the estimate from `sshare` is 0.15 at 1.5 times that use (about 115th). So:
 
 - CPU work is rationed. The data build was stopped once it had what the presentation needs.
-- GPU jobs ask for 2 cores per card (one process per card, data read from memory-mapped shards).
+- GPU jobs ask for 2 cores per card at most (one process per card, data read from memory-mapped
+  shards); since 3 Dec the one-card links ask for 1 (`MAXGPT_CORES_PER_GPU=1` in `slurm/env.sh`),
+  which is being measured.
 - The run takes whatever job size starts first (5.4). The trainer gives the same steps on 1, 2
   or 4 cards and a run may change between jobs (`scripts/test_ddp.py` [6b]).
 
 Check the current state with:
 `squeue -p gpu -t PD -h -o "%Q %u %b %l %r" | sort -rn | head -30`, `sprio -j <job>`, `sshare -U -l`.
+
+**What starts at our priority (measured 3 Dec).** From 1 Dec 16:30 to 3 Dec 21:00 CST none of our
+jobs started (limits of 8, 24 and 48 hours; about 120 eligible jobs ahead, fair share unchanged at
+0.242). In the same 52 hours 714 H100 jobs did start, 143 of them from accounts at or below our
+priority, and every one of those had a limit of two hours or less: 105 with 20 minutes or less
+(median wait 2.8 hours), 35 with 55 minutes (median wait 13.7 hours), 2 a little longer. The
+scheduler fits a short job into a gap in front of a job that is still waiting for its cards. On
+the quieter days before (28 to 30 Nov) low-priority jobs of one and two days started too. So a
+long run on this cluster has to be able to live on one-hour jobs, and to move up to a longer or
+bigger job when one starts. That is what 5.4 now does. `docs/aces_field_notes.md` section 5 has
+the tables.
+
+**Why our priority is where it is, and when it changes (measured 3 Dec).** Every account has the
+same share, so fair share is the account's decayed core-hours ranked against the other 895
+accounts, counted in users. One account with 541 users sits at about 865 core-hours. Ours is at
+1,116 (the data build), just on the wrong side: 0.24 instead of about 0.42, which is the
+difference between nothing over an hour starting and jobs of 4 to 8 hours starting after about 5
+hours. Use decays by 4.8% a day, so the account gets under 865 about 5 days after it stops
+using cores (about 8 or 9 Dec), and each core-hour used before then adds about half an hour.
+So until then: one core per card, no data build, and the side experiments wait. After that the
+same budget holds: about 42 core-hours a day keep an account at that level, which is one card
+around the clock with 1 core, and not with 2.
 
 ## 2b. Speed (measured 1 Dec 2026)
 
@@ -260,37 +288,63 @@ queued at low priority and are reported when they finish; they ran at 3e-4, so a
 not have been stacked on 1e-3 untested in any case. The fine-tuning rates in 5.5 were written for
 a 3e-4 peak and should be scaled with the new one.
 
-**5.4 The main run**, queued in three job sizes at once, with a pause step:
+**5.4 The main run**, queued as links of several sizes and lengths at once, with a pause step:
 
 ```bash
-MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh -A $A 1 2 4
+MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh -A $A 1@0:55:00 1 2 4
 bash slurm/status.sh
 ```
 
-The plan of 30 Nov paused at 20B tokens (step 19,072). On 1 Dec the due date turned out to be
-14 Dec and the pause moved to 35.0B (step 33,376): as far as the data built so far and the 50,000
-SU reach. Every 5B tokens the run keeps a permanent checkpoint (`milestone_00019072.pt` is 20.0B),
-so the 20B model is still there to compare with later ones. The run writes a weights-only snapshot
-every 250 steps and keeps the last 20. When it stops it leaves `PAUSED`, and queued links exit on
-their own.
+A link is asked for as `<GPUs>` (two days, the partition's limit) or `<GPUs>@<time limit>`. Each
+kind has its own job name (`maxgpt-ultra-g1`, `maxgpt-ultra-g1-55m`, ...), 2 cores per card, and
+is told to stop a tenth of its limit before the end (5 to 15 minutes). The 55-minute links are
+what starts on a busy day (2a); the two-day and multi-card links are in line for a lull.
 
-How the sizes share one run (`slurm/pretrain_chain.sbatch`, tested by `scripts/test_slurm_chain.sh`
-[11] to [24]): the run folder holds `LOCK/owner`, the job that trains. A job that starts and finds a
-smaller job training asks it to checkpoint (the same `STOP` file the time limit uses), waits up to
-30 minutes, then carries on from that checkpoint. A job that finds an equal or bigger one training
-exits at once. A lock left by a job the scheduler no longer knows is cleared; a scheduler that does
-not answer is never read as "gone". A watchdog in every link stops a trainer that has logged
-nothing for 45 minutes (exit 6), so a hung process cannot burn the rest of the limit.
+The plan of 30 Nov paused at 20B tokens (step 19,072). On 1 Dec the due date turned out to be
+14 Dec and the pause moved to 35.0B (step 33,376): as far as the data built so far reaches.
+Every 5B tokens the run keeps a permanent checkpoint (`milestone_00019072.pt` is 20.0B),
+so the 20B model is still there to compare with later ones. The run writes a weights-only snapshot
+every 250 steps and keeps the last 20, and a full checkpoint every 15 minutes and whenever it is
+asked to stop. When it reaches the pause step it leaves `PAUSED`, and queued links exit on their own.
+
+How the kinds share one run (`slurm/pretrain_chain.sbatch`, tested by `scripts/test_slurm_chain.sh`
+[11] to [30]): the run folder holds `LOCK/owner`, the job that trains, with its GPU count and the
+end of its time limit. A job that starts measures itself against the one in charge by what each
+can still give the run, GPUs times seconds left:
+
+- it asks for the run when it can give half as much again, and at least 15 minutes per GPU more
+  (`MAXGPT_RENEW_GAIN`): the trainer in charge checkpoints (the same `STOP` file the time limit
+  uses), the newcomer waits up to 30 minutes and carries on from that checkpoint;
+- otherwise it exits at once and queues itself again for the moment a link like it would be of
+  use, six hours at the latest.
+
+So a two-day link takes over from a 55-minute one, a four-card link from a one-card link, and a
+link of the same kind renews the run once the one in charge is a third of the way through its
+limit. A job that does not know its limit (outside Slurm) falls back to "the bigger job wins".
+
+Before a job asks a working trainer to stop, it shows that it can train. `MAXGPT_PREFLIGHT` (set
+in `slurm/env.sh` to `python scripts/gpu_preflight.py --min-free-gb 60`) must pass: every card
+answers and is empty. And with `MAXGPT_DRYRUN_STEPS=2` a job with several cards first runs the
+trainer for two steps in a folder of its own, unless a job of its size has trained this run
+before (`RAN.g<GPUs>` in the run folder). A trial that fails leaves `TRIAL_FAILED.g<GPUs>` and
+the job leaves (exit 8); the trainer in charge never notices. A job that did take the run over
+and then got nowhere leaves `NO_TAKEOVER.g<GPUs>`, which keeps jobs of its size from asking again
+until one of them has trained an idle run or the file is deleted.
+
+A lock left by a job the scheduler no longer knows is cleared; a scheduler that does not answer
+is never read as "gone". A watchdog in every link stops a trainer that has logged nothing for 45
+minutes (exit 6), so a hung process cannot burn the rest of the limit.
 
 **The links keep the queue stocked themselves**, because nobody may be watching (a laptop that
 sleeps takes every local watcher with it). A link queued by `queue_run.sh` is handed that same
-command, and:
+command (and its own limit, when that is not two days), and:
 
-- a link that stops at its time limit, stalls or crashes queues one more of its size and lets the
-  waiting links of the other sizes start as soon as they can;
-- a link that finds the run in bigger hands, or hands it to a bigger job, queues itself again
-  for six hours later, so a smaller size is always there to fall back on;
-- a size that already has a link waiting is not queued twice;
+- a link puts its successor in line when it starts, parked until the moment it could take over
+  (a third of the way through the limit, six hours at the latest), so the run is renewed in the
+  first opening after that and a link that is killed without a word is still followed;
+- a link that stops at its time limit, stalls or crashes queues one more of its kind (unless one
+  is waiting) and lets the waiting links of the other kinds start as soon as they can;
+- a kind that already has a link waiting is not queued twice;
 - nothing is queued once the run is finished, paused (`PAUSED`) or halted, when the file
   `NOQUEUE` is in the run folder, or after three links in a row that made no progress (the
   count is in `STRIKES`; delete it after fixing the cause).
@@ -310,13 +364,14 @@ the proxy runs finish:
 mkdir -p runs/pretrain && echo "settings not final" > runs/pretrain/HOLD
 MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh -A $A 2 4
 # when configs/ultra_h100.yaml is final (committed and pulled):
-rm runs/pretrain/HOLD && MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh --wake -A $A 1
+rm runs/pretrain/HOLD && MAXGPT_PAUSE_AT_STEP=33376 bash slurm/aces/queue_run.sh --wake -A $A 1@0:55:00 1
 ```
 To stop everything by hand: `touch runs/pretrain/NOQUEUE`, then `scancel` the links (`squeue -u
 $USER`). `--once` queues links that do not queue successors.
 
 Exit codes: 0 done, paused, handed over or nothing to do; 3 a halt file; 4 the trainer in charge
-did not hand over; 5 the scheduler did not answer; 6 stalled; 7 lost the lock.
+did not hand over; 5 the scheduler did not answer; 6 stalled; 7 lost the lock; 8 the check or the
+trial before a take-over failed.
 
 **5.5 The demo model.** Both routes fine-tune on `data/sft.jsonl`, which the data job writes only
 after the last shard. With the build stopped early, make it on its own first (a small CPU job or
@@ -365,26 +420,30 @@ proves the checkpoint is unchanged. Delete `runs/pretrain/PAUSED` and submit lin
 
 ## 6. Dates
 
-Revised 1 Dec for the measured queue and the measured speed (42,000 tokens per second per card,
-3.6B tokens a day):
+The presentation is on Mon 14 Dec 2026. One card does 3.6B tokens a day, so 20B tokens is 132
+card-hours: 33 hours on four cards, 66 on two, 5.5 days on one that never stops.
 
 | When | What |
 |---|---|
 | Mon 30 Nov | Access, free setup, data job. Done. |
-| Tue 1 Dec | Data to 35B tokens. Proxy runs queued 10:09 CST; the first three started 15:44 to 16:22 and end near midnight. |
-| Wed 2 Dec, noon | A/B cutoff. The main run is queued in three sizes with the settings the verdict picks. |
-| Sat 5 Dec, noon | The newest milestone becomes the demo checkpoint: about 10B if one card carried the run alone from Wednesday afternoon, up to 20B if two or four cards did for most of it. |
-| Sat 5 and Sun 6 Dec | Merge (route A) or decay branch (route B), fine-tuning, scoring, copy to the Mac. |
+| Tue 1 Dec | Data to 35B tokens. Four proxy runs started 15:44 to 16:25 CST and finished that night. |
+| Wed 2 Dec | Learning rate set from those four (5.3). The real run queued as two-day links of 1, 2 and 4 cards at 14:00 CST. |
+| Wed 2 and Thu 3 Dec | Nothing started (2a). |
+| Thu 3 Dec, night | The run requeued with 55-minute links beside the long ones (5.4). |
+| Fri 11 Dec, evening | The newest 5B milestone becomes the demo checkpoint, whatever it is. |
+| Sat 12 and Sun 13 Dec | Merge (route A) or decay branch (route B), fine-tuning, scoring, copy to the Mac. |
+| Mon 14 Dec | Presentation. |
 
-20B tokens is 132 card-hours: 33 hours on four cards, 66 on two, 5.5 days on one. Routes A
-and B work from any 5B milestone with the matching branch config. Route B needs the decay-phase
-shards, which do not exist until the data build is finished: without them set
+Routes A and B work from any 5B milestone with the matching branch config. Route B needs the
+decay-phase shards, which do not exist until the data build is finished: without them set
 `train.anneal.optional: true` in the branch config, or use route A.
 
 ## 7. Still unknown
 
-Whether four cards give four times one card's speed here (the launch test is still queued), and
-whether the shared compile cache works across jobs. The installed PyTorch build (CUDA 13.2) works
+Whether four cards give four times one card's speed here (no multi-card job has started yet), and
+whether the shared compile cache works across jobs (the first link's log will show it: the time
+from "starting on" to the first logged step). How long a checkpoint write and a benchmark pass
+take for the real model, which decides how short a link can usefully be. The installed PyTorch build (CUDA 13.2) works
 with the driver on ac045; in case another node's driver is older, a second environment with the
 CUDA 12.6 build sits beside the first, and `slurm/env.sh` on the cluster switches a job to it
 when the default build cannot use the GPU. Whether ACCESS service units expire
