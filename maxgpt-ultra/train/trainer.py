@@ -244,6 +244,10 @@ class Trainer:
         # a model can still be averaged from them after the run has gone far past: the 20B and 50B
         # comparison models of a run that does not stop there.
         self.weights_keep_at = {int(x) for x in (tcfg.get("weights_keep_at_steps") or [])}
+        # With `weights_archive: true` every snapshot also gets a name in <run>_archive/checkpoints the
+        # moment one is written, before the run prunes its older ones: the whole series of a long run
+        # stays, to average any stretch of it later and to study how the model changed on the way.
+        self.weights_archive = bool(tcfg.get("weights_archive", False))
         self.eval_every = int(tcfg.get("eval_every", 0))
         # Duty cycle: the share of wall time the cards may work. 0.6 means every step is followed by
         # an idle pause of 2/3 of its own duration, which cuts average power and heat by ~40% with no
@@ -342,6 +346,9 @@ class Trainer:
                   f"gpus={self.world} micro_batch={self.micro_batch}/gpu grad_accum={ga_total} total "
                   f"({'shares ' + str(self.rank_shares) if self.rank_shares else str(self.grad_accum) + '/gpu'}) "
                   f"-> {self.tokens_per_step:,} tokens/step", flush=True)
+            if self.weights_archive and (self.weights_every > 0 or self.decay_weights_every > 0):
+                print(f"[train] every weight snapshot also gets a name in {self.ckpt.archive_dir()} "
+                      f"(weights_archive: true)", flush=True)
             if self._ddp and asked not in (None, ""):
                 # what DDP itself holds, so the log shows the setting reached it
                 aside = "" if self.bucket_mb == asked else ", set aside: the test exchange of one piece was not exact"
@@ -730,5 +737,18 @@ class Trainer:
         due = due or (self.weights_every > 0 and self.step % self.weights_every == 0)
         if (due or force) and self.step != self._last_weights_step and self.step > 0:
             keep = self.weights_keep if self.weights_every > 0 else self.decay_weights_keep
-            self.ckpt.save_weights(self.model, self.step, keep=keep)
+            self.ckpt.save_weights(self.model, self.step, keep=keep,
+                                   before_prune=self._archive_weights if self.weights_archive else None)
             self._last_weights_step = self.step
+
+    def _archive_weights(self) -> None:
+        """Between writing a weight snapshot and pruning the older ones: every snapshot that exists gets a
+        name in the archive (CheckpointManager.archive_weights). A failure is logged and never stops the
+        training; the run then keeps only its own newest snapshots, as it would without an archive."""
+        try:
+            n, new = self.ckpt.archive_weights()
+            self._log({"step": self.step, "event": "weights_archived", "new": new, "snapshots": n})
+        except Exception as e:
+            self._log({"step": self.step, "event": "weights_archive_failed", "error": f"{type(e).__name__}: {e}"[:300]})
+            print(f"[train] WARNING: could not archive the weight snapshots at step {self.step:,} "
+                  f"({type(e).__name__}: {e}); training goes on", flush=True)

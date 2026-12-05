@@ -13,3 +13,4 @@ train:
   keep_decay_start: false
   decay_weights_every: 1000
   weights_keep_at_steps: []   # the main run sets snapshots aside at 20B and 50B; a side run has nothing to set aside
+  weights_archive: false      # nor a series worth archiving: the decay keeps its own snapshots

@@ -407,7 +407,11 @@ before then still carry step 33,376 and hand it on to their successors.
 Every 5B tokens the run keeps a permanent checkpoint (`milestone_00019072.pt` is 20.0B),
 so the 20B model is still there to compare with later ones. The run writes a weights-only snapshot
 every 250 steps and keeps the last 20, and a full checkpoint every 15 minutes and whenever it is
-asked to stop. When it reaches the pause step it leaves `PAUSED`, and queued links exit on their own.
+asked to stop. Every snapshot also stays in `runs/pretrain_archive/checkpoints/` (Max, 4 Dec: keep
+the small ones too): the links that start after 4 Dec give each a second name there before the run
+prunes it (`weights_archive: true`), and the ones written before that were linked by hand before
+any was pruned, so the series is whole from step 250 on: 381 files of 4.1 GB over 100B tokens,
+1.55 TB. `scripts/merge_weights.py --run runs/pretrain_archive` reads the folder like a run's own. When it reaches the pause step it leaves `PAUSED`, and queued links exit on their own.
 
 How the kinds share one run (`slurm/pretrain_chain.sbatch`, tested by `scripts/test_slurm_chain.sh`
 [11] to [33]): the run folder holds `LOCK/owner`, the job that trains, with its GPU count, the

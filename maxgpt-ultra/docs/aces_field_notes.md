@@ -301,6 +301,15 @@ for one job moved between 5 PM, 2 AM and 5 AM during one afternoon; the job star
   11). `--constraint=<feature>` asks for one, and `scontrol show node <name>` lists a node's
   features and which partitions share it (the two-card and four-card Intel nodes are in `cpu`
   too, so CPU jobs can hold every core of a node whose cards are all free).
+- There is nothing to run a command on a schedule: `scrontab` answers "scrontab is disabled on
+  this cluster". Whatever has to happen regularly belongs in a job that is running anyway. The
+  case here was keeping weight snapshots before the run prunes them: it went into the trainer
+  (`weights_archive`), after one evening of a laptop doing it over ssh.
+- Shares in the queue are equal per account (`sshare`: `RawShares` 1 for each of about 900
+  accounts), so a larger balance of units does not buy priority.
+- `scontrol show res` lists reservations, among them maintenance windows: a job whose time limit
+  reaches into one does not start before it. On 4 Dec there was none, only two Intel nodes
+  reserved for another project.
 
 ## 7. Measured performance
 
@@ -360,6 +369,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | `scripts/gpu_preflight.py` | one line per card (NVIDIA or Intel): free memory and a small computation, exit 1 at the first card that fails, after two minutes without an answer, or when fewer cards are visible than the job was given |
 | `scripts/exchange_bench.py`, `scripts/host_copy_bench.py` | Intel cards: what the exchange of a gradient costs by itself, and how fast a buffer moves between a card and host memory with one card and with all of them copying |
 | `scripts/exchange_check.py`, `settle_bucket_setting` in `train/dist.py` | is the exchange between the cards exact: every value of a test buffer the size of the gradient, compared on every process; by hand on any node, and by the trainer itself at the start of every job that wants the gradient to travel as one piece |
+| `weights_archive: true` (`train/checkpoint.py`, `archive_weights`) | a long run keeps every weights-only snapshot: each gets a second name (a hard link) in `runs/<run>_archive/checkpoints/` the moment one is written and before the run prunes its older ones, so the run's folder stays small and the whole series stays; a failure only warns |
 | `scripts/ddp_probe.py` | does multi-card training work on this machine: collectives of several sizes and a small DDP backward, in under a minute |
 | `scripts/device_probe.py` | tokens per second and peak memory of the real model on one card of any kind, without data or optimizer |
 | `configs/ultra_pvc.yaml`, `slurm/aces/queue_run.sh --pvc` | the same run on the Intel cards: half the micro-batch, twice the accumulation, links kept on whole nodes |

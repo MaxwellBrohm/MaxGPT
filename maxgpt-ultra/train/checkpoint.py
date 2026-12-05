@@ -69,12 +69,16 @@ class CheckpointManager:
             except OSError:
                 pass
 
-    def save_weights(self, model, step: int, keep: int = 12) -> str:
+    def save_weights(self, model, step: int, keep: int = 12, before_prune=None) -> str:
         """A weights-only snapshot (fp32 state_dict, ~4 bytes/param, no optimizer state) kept in its
         own series `weights_XXXXXXXX.pt` with its own retention. Used through the decay phase so
-        the end-of-run checkpoint averaging has candidates without keeping 15GB full checkpoints."""
+        the end-of-run checkpoint averaging has candidates without keeping 15GB full checkpoints.
+        `before_prune`, if given, is called once the new file is in place and before any older one
+        is removed: the moment at which every snapshot of the series still exists."""
         path = os.path.join(self.dir, f"weights_{step:08d}.pt")
         _atomic_save({"model": model.state_dict(), "step": step}, path)
+        if before_prune is not None:
+            before_prune()
         for p in sorted(glob.glob(os.path.join(self.dir, "weights_*.pt")))[:-keep] if keep > 0 else []:
             try:
                 os.remove(p)
@@ -98,6 +102,33 @@ class CheckpointManager:
             except OSError:
                 shutil.copy2(src, dst)
         return len(glob.glob(os.path.join(dst_dir, "weights_*.pt")))
+
+    def archive_dir(self) -> str:
+        """<run>_archive/checkpoints: a folder BESIDE the run and laid out like one, where no pruning looks."""
+        return os.path.join(os.path.dirname(os.path.abspath(self.dir)) + "_archive", "checkpoints")
+
+    def archive_weights(self) -> tuple[int, int]:
+        """Give every weights-only snapshot that exists right now a second name in archive_dir(): a hard
+        link where the filesystem allows it (no extra space until the run prunes its own name for the
+        file), a copy otherwise, written under a temporary name first so that a file with a snapshot's
+        name is always a whole one. Returns (snapshots in the archive, how many of them are new).
+        `scripts/merge_weights.py --run <run>_archive` reads the folder like a run's own."""
+        dst_dir = self.archive_dir()
+        os.makedirs(dst_dir, exist_ok=True)
+        new = 0
+        for src in sorted(glob.glob(os.path.join(self.dir, "weights_*.pt"))):
+            dst = os.path.join(dst_dir, os.path.basename(src))
+            if os.path.exists(dst):
+                continue
+            try:
+                os.link(src, dst)
+            except FileExistsError:                 # someone else gave it the name in the meantime
+                continue
+            except OSError:
+                shutil.copy2(src, dst + ".tmp")
+                os.replace(dst + ".tmp", dst)
+            new += 1
+        return len(glob.glob(os.path.join(dst_dir, "weights_*.pt"))), new
 
     def keep_copy(self, name: str) -> str | None:
         """A permanent copy of the latest full checkpoint as <name>.pt, which pruning never touches

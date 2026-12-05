@@ -527,6 +527,122 @@ def main() -> None:
         "a failure to set snapshots aside is logged each time and the run goes on"
     print("  snapshots 2, 4, 6 set aside at step 7 and still there at step 16; the averaging script reads them; a blocked folder does not stop the run ✓")
 
+    print("\n[16] with weights_archive every snapshot gets a second name beside the run before the run prunes it")
+    out16 = OUT + "_arch"
+    arch16 = out16 + "_archive"
+    shutil.rmtree(arch16, ignore_errors=True)
+    arch_cfg = {**tcfg, "weights_every": 2, "weights_keep": 3, "decay_weights_every": 0, "milestone_tokens": 0}
+    arch_on = {**arch_cfg, "weights_archive": True}
+    in_arch = lambda run, name: os.path.join(run + "_archive", "checkpoints", name)
+    # a link that ran before the option existed: three snapshots, and no archive
+    make(out16, cfg=arch_cfg, wipe=True).train(pause_at_step=6)
+    assert [s for s, _ in snapshots(out16)] == [2, 4, 6] and not os.path.exists(arch16), "no archive unless the config asks for one"
+    # the next link has the option: writing step 8 prunes step 2, which has to be in the archive by then
+    on16 = make(out16, cfg=arch_on)
+    assert on16.resume_if_available() and on16.step == 6
+    os.remove(os.path.join(out16, "PAUSED"))
+    on16.train(pause_at_step=8)
+    assert [s for s, _ in snapshots(out16)] == [4, 6, 8], snapshots(out16)
+    assert [s for s, _ in snapshots(arch16)] == [2, 4, 6, 8], \
+        f"the snapshots an earlier link wrote must be archived before the first of them is pruned: {snapshots(arch16)}"
+    more16 = make(out16, cfg=arch_on)
+    assert more16.resume_if_available() and more16.step == 8
+    os.remove(os.path.join(out16, "PAUSED"))
+    more16.train(pause_at_step=14)
+    assert [s for s, _ in snapshots(out16)] == [10, 12, 14], "the run's own retention is what it was"
+    assert sorted(os.listdir(os.path.join(arch16, "checkpoints"))) == [f"weights_{s:08d}.pt" for s in range(2, 15, 2)], \
+        f"every snapshot of the run, and nothing else: {sorted(os.listdir(os.path.join(arch16, 'checkpoints')))}"
+    assert os.path.samefile(os.path.join(out16, "checkpoints", "weights_00000014.pt"), in_arch(out16, "weights_00000014.pt")), \
+        "a second name for the same file, not a copy"
+    ref16 = OUT + "_arch_ref"
+    shutil.rmtree(ref16 + "_archive", ignore_errors=True)
+    make(ref16, cfg={**arch_cfg, "weights_keep": 100}, wipe=True).train(pause_at_step=4)
+    a16 = torch.load(in_arch(out16, "weights_00000004.pt"), map_location="cpu", weights_only=False)
+    b16 = torch.load(os.path.join(ref16, "checkpoints", "weights_00000004.pt"), map_location="cpu", weights_only=False)
+    assert a16["step"] == 4 and all(torch.equal(a16["model"][k], b16["model"][k]) for k in b16["model"]), \
+        "the archived file the run has pruned must be the step-4 model, whole"
+    assert not os.path.exists(ref16 + "_archive")
+    rows16 = [json.loads(l) for l in open(os.path.join(out16, "metrics.jsonl"), encoding="utf-8") if l.strip()]
+    assert [(r["step"], r["new"], r["snapshots"]) for r in rows16 if r.get("event") == "weights_archived"] == \
+        [(8, 4, 4), (10, 1, 5), (12, 1, 6), (14, 1, 7)], [r for r in rows16 if r.get("event", "").startswith("weights_")]
+    r16 = subprocess.run([sys.executable, os.path.join(root, "scripts", "merge_weights.py"), "--run", arch16, "--upto", "14",
+                          "--window-steps", "14", "--min-count", "7", "--out", os.path.join(d, "merged16.pt")],
+                         cwd=root, capture_output=True, text=True, timeout=300)
+    assert r16.returncode == 0, r16.stdout + r16.stderr
+    assert torch.load(os.path.join(d, "merged16.pt"), map_location="cpu", weights_only=False)["merged_from"] == list(range(2, 15, 2))
+    out16b = OUT + "_arch_blocked"                        # the archive cannot be made: training must not care
+    for stale in (out16b + "_archive",):
+        shutil.rmtree(stale, ignore_errors=True)
+        if os.path.exists(stale):
+            os.remove(stale)
+    shutil.rmtree(out16b, ignore_errors=True)
+    open(out16b + "_archive", "w").close()                # a file where the archive folder would go
+    t16b = make(out16b, cfg=arch_on)
+    t16b.train(pause_at_step=10)
+    rows16b = [json.loads(l) for l in open(os.path.join(out16b, "metrics.jsonl"), encoding="utf-8") if l.strip()]
+    assert t16b.step == 10 and [r["step"] for r in rows16b if r.get("event") == "weights_archive_failed"] == [2, 4, 6, 8, 10], \
+        "a failure to archive is logged each time and the run goes on"
+    assert [s for s, _ in snapshots(out16b)] == [6, 8, 10], "and the run keeps its own newest snapshots as before"
+    os.remove(out16b + "_archive")
+    # the checkpoint manager by itself: where a hard link is refused it copies, and never leaves half a file under a snapshot's name
+    from train.checkpoint import CheckpointManager
+    cm16 = CheckpointManager(os.path.join(d, "cm16", "checkpoints"))
+    snap16 = lambda s: torch.save({"model": {"w": torch.full((3,), float(s))}, "step": s}, os.path.join(cm16.dir, f"weights_{s:08d}.pt"))
+    snap16(1), snap16(2)
+    torch.save({"x": 1}, os.path.join(cm16.dir, "ckpt_00000002.pt"))
+    adir16 = cm16.archive_dir()
+    assert adir16 == os.path.join(os.path.abspath(d), "cm16_archive", "checkpoints"), adir16
+    real_link, real_copy = os.link, shutil.copy2
+
+    def no_link(src, dst, **kw):
+        raise OSError("this filesystem has no hard links")
+
+    def half_copy(src, dst, **kw):
+        with open(dst, "wb") as f:
+            f.write(b"half")
+        raise OSError("the disk went away")
+
+    def raced_link(src, dst, **kw):
+        real_link(src, dst)
+        raise FileExistsError(dst)
+
+    os.link = no_link
+    try:
+        assert cm16.archive_weights() == (2, 2)
+        assert sorted(os.listdir(adir16)) == ["weights_00000001.pt", "weights_00000002.pt"], \
+            f"snapshots only (no full checkpoint), and no temporary file left: {sorted(os.listdir(adir16))}"
+        assert all(os.stat(os.path.join(adir16, n)).st_nlink == 1 for n in os.listdir(adir16)), "copies, since links were refused"
+        assert float(torch.load(os.path.join(adir16, "weights_00000002.pt"), weights_only=False)["model"]["w"][0]) == 2.0
+        assert cm16.archive_weights() == (2, 0), "a second call finds nothing new"
+        snap16(3)
+        shutil.copy2 = half_copy
+        broke16 = False
+        try:
+            cm16.archive_weights()
+        except OSError:
+            broke16 = True
+        shutil.copy2 = real_copy
+        assert broke16 and "weights_00000003.pt" not in os.listdir(adir16), \
+            "a copy that broke off must not leave a file with a snapshot's name"
+        assert cm16.archive_weights() == (3, 1), "the next call makes it whole"
+        assert sorted(os.listdir(adir16)) == [f"weights_{s:08d}.pt" for s in (1, 2, 3)]
+        assert torch.load(os.path.join(adir16, "weights_00000003.pt"), weights_only=False)["step"] == 3
+    finally:
+        os.link, shutil.copy2 = real_link, real_copy
+    snap16(4)
+    os.link = raced_link                                  # someone else gives the file its archive name in between
+    try:
+        assert cm16.archive_weights() == (4, 0), "a name that appeared in the meantime is not an error and not ours to count"
+    finally:
+        os.link = real_link
+    assert os.stat(os.path.join(adir16, "weights_00000004.pt")).st_nlink == 2, "and it is not replaced by a copy"
+    from cfg import load_yaml
+    real16 = lambda name: load_yaml(os.path.join(root, "configs", name))["train"].get("weights_archive")
+    assert real16("ultra_h100.yaml") is True and real16("ultra_pvc.yaml") is True, "the main run archives its snapshots, on either kind of card"
+    assert real16("ultra_h100_demo20.yaml") is False and real16("ultra_h100_demo25.yaml") is False, "a side run has no series to archive"
+    print("  snapshots 2 to 14 all in the archive while the run keeps its newest three; written before the option was on: archived"
+          " before pruned; a blocked archive does not stop the run; no links: whole copies only ✓")
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)
