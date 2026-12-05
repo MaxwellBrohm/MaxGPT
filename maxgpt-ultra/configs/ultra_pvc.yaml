@@ -9,6 +9,10 @@ train:
   compile_modes: [default]    # 13,300 tokens/s per card against 7,200 uncompiled; the autotuned mode is tried on CUDA only
   ddp_bucket_mb: whole        # the gradient goes to the other cards as one piece of 4,171 MB: 68,100 tokens/s on eight
                               # cards against 63,900 with PyTorch's 25 MB pieces (4 Dec 2026; not timed on two or four
-                              # cards). Proven exact on ONE node of each kind, value for value (scripts/exchange_check.py
-                              # on eight, four and two cards, 4 Dec). NOT for a group that spans nodes: there an
-                              # all-reduce above 4 GiB came back wrong at its far end (docs/aces_field_notes.md, 11).
+                              # cards). Used only where it is exact: at every start the trainer sends a test buffer of
+                              # that size through the same exchange and compares every value on every card, and a
+                              # wrong value means 25 MB pieces for that job (settle_bucket_setting in train/dist.py).
+                              # By hand it was proven on an eight-card node without a link between its cards and on a
+                              # four-card and a two-card node with linked cards (scripts/exchange_check.py, 4 Dec).
+                              # NOT for a group that spans nodes: there an all-reduce above 4 GiB came back wrong at
+                              # its far end (docs/aces_field_notes.md, 11), and the trainer refuses the setting.

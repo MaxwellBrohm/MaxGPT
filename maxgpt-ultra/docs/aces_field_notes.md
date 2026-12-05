@@ -296,6 +296,11 @@ for one job moved between 5 PM, 2 AM and 5 AM during one afternoon; the job star
   so loop on it.
 - Job output goes where `--output` says, relative to the folder `sbatch` was run from. That
   folder has to exist (standard Slurm; here `logs/` was always made first).
+- Nodes carry features that `sinfo` does not show unless asked: `sinfo -p pvc -N -o "%N %G %f"`
+  (on the Intel nodes `xelink4`, `xelink2`, `no_xelink`, `gen4_fabric`, `gen5_fabric`; section
+  11). `--constraint=<feature>` asks for one, and `scontrol show node <name>` lists a node's
+  features and which partitions share it (the two-card and four-card Intel nodes are in `cpu`
+  too, so CPU jobs can hold every core of a node whose cards are all free).
 
 ## 7. Measured performance
 
@@ -342,6 +347,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | The check before training passed a node that showed seven of its eight cards. | none (found by hand the same hour) | A check counts what it expects. Testing only what it can see is not enough. |
 | A faster setting for the exchange between cards went into the run's config on the strength of three sampled values per card and "the same loss at step 6". At step 6 the learning rate is a few millionths: that loss would have come out the same with half the gradient missing. A test on two nodes then got a wrong value from an exchange of the same size. | none (switched off before any job used it; proven value for value the same afternoon) | Before trusting a check, ask what it would have shown had the thing been broken. Then break the thing on purpose and look. |
 | The node with the lost card was added to the waiting jobs with `scontrol update ... ExcNodeList`. Two of them started that afternoon, saw the run in better hands and queued themselves again from their own environment, which did not have it. | none (seen 45 minutes later, before a job landed there) | A setting that must outlive a job goes in the file every job reads at its start (`slurm/env.sh`). What is written into one job dies with that job. After changing a waiting job, look at the next job it queues. |
+| Every test on four Intel cards had landed on the same node, and the notes said "the four-card nodes exchange directly". The cluster has four-card nodes with linked cards and four-card nodes without, named in each node's Slurm features, which nobody had read. A two-node test asked for "two four-card nodes", got one of each, and its process group died while forming. A faster exchange setting had by then been proven on three nodes and switched on for every kind. | one two-node test; the next one had to wait for two matching nodes to be free | Read what the scheduler knows about a node (`sinfo -o "%N %G %f"`) before calling two nodes the same, and write the node's name beside every measurement. What must be right on every node is checked by every job on its own node. |
 
 ## 9. What can be copied from this repository
 
@@ -353,6 +359,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | `slurm/aces/queue_run.sh` | queue links of several sizes and lengths (`1@0:55:00 1 2 4`) with 2 cores per card, each kind under its own job name; refuses to queue a run with no stopping point |
 | `scripts/gpu_preflight.py` | one line per card (NVIDIA or Intel): free memory and a small computation, exit 1 at the first card that fails, after two minutes without an answer, or when fewer cards are visible than the job was given |
 | `scripts/exchange_bench.py`, `scripts/host_copy_bench.py` | Intel cards: what the exchange of a gradient costs by itself, and how fast a buffer moves between a card and host memory with one card and with all of them copying |
+| `scripts/exchange_check.py`, `settle_bucket_setting` in `train/dist.py` | is the exchange between the cards exact: every value of a test buffer the size of the gradient, compared on every process; by hand on any node, and by the trainer itself at the start of every job that wants the gradient to travel as one piece |
 | `scripts/ddp_probe.py` | does multi-card training work on this machine: collectives of several sizes and a small DDP backward, in under a minute |
 | `scripts/device_probe.py` | tokens per second and peak memory of the real model on one card of any kind, without data or optimizer |
 | `configs/ultra_pvc.yaml`, `slurm/aces/queue_run.sh --pvc` | the same run on the Intel cards: half the micro-batch, twice the accumulation, links kept on whole nodes |
@@ -378,8 +385,13 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 - Several Intel cards in one job pay for every optimizer step with an exchange through host
   memory: about one second per GB of gradient on eight cards (section 11). A small model has a
   small gradient, but it also has short steps, so measure before believing a card count.
-- For a job of several cards the four-card nodes are the ones to want: their cards exchange a
-  4 GB buffer in under a tenth of a second, the eight-card nodes need almost five (section 11).
+- For a job of several cards the nodes with linked cards are the ones to want
+  (`--constraint=xelink4` or `xelink2`): their cards exchange a 4 GB buffer in under a tenth of
+  a second, cards without a link need almost five on eight cards (section 11, "The nodes are of
+  three kinds"). The number of cards on a node does not tell the kind; `sinfo -o "%N %G %f"` does.
+- A setting whose failure would be silent (a faster exchange, a different transport) is proven
+  by every job on the cards it was given, at its start, and not once by hand on the nodes a test
+  happened to land on (section 11, "Every job now proves the exchange").
 - Keep an array off the nodes with a known bad card (`--exclude=ac089,ac024,ac068` on 4 Dec 2026;
   section 11 says how each was found). A faulty node is idle more often than the others, so
   short jobs are sent to it first, and a check of the card at the start of every job
@@ -401,6 +413,35 @@ and 515 GB. Ask with `-p pvc --gres=gpu:pvc:N`. One user may hold 20 of these ca
 | 6 | ac079 |
 | 4 | ac012, ac013, ac025, ac034, ac039, ac078, ac081, ac085, ac089, ac099, ac101, ac102 (ac010 drained, ac011 reserved) |
 | 2 | ac082, ac083, ac086, ac087, ac094, ac095, ac097, ac100 (ac103 reserved) |
+
+**The nodes are of three kinds, and the count of cards does not say which.** On some nodes the
+cards are linked to each other (Intel's Xe Link), on others they are not, and Slurm says so in
+each node's features: `sinfo -p pvc -N -o "%N %G %f" | sort -u`.
+
+| Feature | What it means | Nodes on 4 Dec |
+|---|---|---|
+| `gen5_fabric,xelink4` | four cards, linked to each other | ac081, ac085, ac099 (and ac089, whose first card hangs) |
+| `gen5_fabric,xelink2` | two cards, linked | ac082, ac086, ac087, ac094, ac095, ac097, ac100 (ac103 reserved) |
+| `gen5_fabric,no_xelink` | no link between the cards | eight cards: ac028, ac032; four: ac034, ac039, ac101, ac102; two: ac083 |
+| `gen4_fabric` (nothing about a link) | not known | eight: ac024, ac068; six: ac079; four: ac012, ac013, ac025, ac078 (ac010, ac011) |
+
+- Linked cards exchange a 4.2 GB buffer in under a tenth of a second. Cards without a link send
+  it through host memory: 4.6 seconds on eight cards ("The gradient exchange, by itself", below).
+  That, and not the number eight, is why eight cards give 64% of eight times one card.
+- Ask for a kind with `--constraint=xelink4` (or `xelink2`, `no_xelink`). There are three usable
+  nodes of four linked cards on the whole cluster.
+- Every speed in the table below was measured on one kind and holds for that kind: four cards on
+  ac081 (linked), two on ac087 (linked), eight on ac028 and ac032 (not linked). Four
+  cards without a link, and every `gen4_fabric` node, have not been through the trainer. For two
+  days these notes said "the four-card nodes exchange directly", from tests that had all landed
+  on ac081. The next test landed on ac039 and failed ("Two nodes", below).
+- A process group cannot mix the kinds. oneCCL collects the link ports of every card when the
+  group forms, and a group in which one node has ports and another has none dies there, on every
+  process: `topo_manager.cpp:1202 get_fabric_ports: condition !host_port_ids.empty() failed`,
+  then `RuntimeError: xccl: onecclCommInitRank failed with code 11`. Two nodes that both have
+  ports formed a group (ac081 and ac085). Nodes that all have none should form one too: that is
+  read from oneCCL's source (`get_fabric_ports` in `src/topology/topo_manager.cpp` returns
+  early when no process has a port) and has not been tried.
 
 **Software.** A second virtual environment with PyTorch's build for Intel GPUs, made after the
 same `module load`: `pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/xpu`.
@@ -450,20 +491,24 @@ out of memory), through the real trainer, tokens per second:
 - A checkpoint of this model is 9.15 GB and is written and read back on one, two, four and eight
   cards; a run started on four cards and a run started on eight log the same loss to five digits.
 
-**The gradient exchange, by itself** (an all-reduce of 1,093.4M float32 values, 4.2 GB, on
-buffers that stay allocated; `scripts/exchange_bench.py`, 4 Dec, two nodes):
+**The gradient exchange, by itself, on nodes without a link between the cards** (an all-reduce
+of 1,093.4M float32 values, 4.2 GB, on buffers that stay allocated; `scripts/exchange_bench.py`,
+4 Dec, on two eight-card nodes: ac032, which is `no_xelink`, and ac024, which is `gen4_fabric`;
+the rows for two and four cards are two and four of ac024's eight):
 
 | Cards | One 4.2 GB buffer | 167 buffers of 25 MB |
 |---|---|---|
 | 2 | 2.5 s | 2.0 s |
 | 4 | 4.3 s | 3.8 s |
-| 8 | 4.6 s on one node, 5.9 s on another | 4.5 s, 5.9 s |
+| 8 | 4.6 s on ac032, 5.9 s on ac024 | 4.5 s, 5.9 s |
 
-- The cards of a node have no link to each other. oneCCL says so when it starts ("topology
+- The cards of these nodes have no link to each other (`no_xelink` and `gen4_fabric` in the
+  table of kinds above). oneCCL says so when it starts ("topology
   recognition shows PCIe connection between devices"; at debug level "no connection between
   vertices") and falls back to the host: it copies every card's buffer to host memory, runs a
   ring all-reduce between the processes over its own transport (libfabric, provider `tcp`) and
-  copies the sum back.
+  copies the sum back. On a node with linked cards the same exchange takes 0.085 seconds
+  ("Two nodes", below).
 - All eight cards of a node hang off one PCIe uplink: `readlink -f
   /sys/class/drm/card<N>/device` shows the same chain of bridges for every card. A 4.2 GB copy
   from one card to host memory takes 0.10 seconds alone and 0.8 when all eight copy at once;
@@ -488,22 +533,33 @@ buffers that stay allocated; `scripts/exchange_bench.py`, 4 Dec, two nodes):
   gone", below). The setting is not meant for these cards, and a shared node is no place to
   find out which others are not.
 
-**Two nodes (4 Dec, 14:48 CST, four minutes on two whole four-card nodes; first look, being
-followed up).** A process group of eight across two nodes forms at once (`xccl`, one
+**Two nodes (4 Dec, 14:48 CST, four minutes on two whole four-card nodes with linked cards,
+ac081 and ac085; first look, being followed up).** A process group of eight across two nodes
+forms at once (`xccl`, one
 `torch.distributed.run` per node with the same rendezvous address). Each node has Ethernet and
 200 Gb InfiniBand (`ib0`, `mlx5_0`). All-reduces on card buffers, values read at both ends:
 
 | Where | Transport | 25 MB | 4,400 MB |
 |---|---|---|---|
-| one four-card node | (inside the node) | 0.001 s | 0.085 s, right at both ends |
+| one four-card node (ac081, linked cards) | (inside the node) | 0.001 s | 0.085 s, right at both ends |
 | two nodes, 8 processes | oneCCL's own choice, which is `tcp` | 0.23 s | **wrong at the far end**: 34 where 36 was due, on every process |
 | two nodes | `FI_PROVIDER=tcp` | 0.23 s | wrong the same way |
 | two nodes | `FI_PROVIDER=psm3` | 0.004 s | wrong at the far end: 35 where 36 was due |
 | two nodes | `FI_PROVIDER=verbs;ofi_rxm` | no group: `fi_getinfo` error -61 | |
 
-What this does and does not say. (1) On a four-card node the whole gradient is exchanged in under
-a tenth of a second where an eight-card node takes 4.6: the four-card nodes' cards reach each
-other directly. The trainer's own numbers agree (four cards give 88% of four times one card;
+The second look (17:30 CST, job 2466227) measured nothing. Asked for "two four-card nodes", it
+was given ac039 and ac085: one without a link between its cards and one with. The group died
+while forming, on all eight processes and with both transports tried (`get_fabric_ports`, in
+"The nodes are of three kinds" above); the whole job, six steps, was over in 2 minutes 42
+seconds. The cards of both nodes passed their check afterwards. The third look asks for the
+kind by name (`--constraint=xelink4`, and a second job with `--constraint=xelink2`), and there
+the cluster is small: three usable nodes of four linked cards, which the `cpu` partition's jobs
+fill as well (that evening one was full of one-card jobs, one of them with two days to run, and
+CPU jobs held every core of the other two).
+
+What this does and does not say. (1) On a node whose cards are linked the whole gradient is
+exchanged in under a tenth of a second where the eight-card nodes, which have no link, take 4.6.
+The trainer's own numbers agree (four linked cards give 88% of four times one card;
 with a 3.8-second exchange they could not). (2) Across nodes the default transport is useless
 (167 pieces of 25 MB would take 38 seconds a step) and `psm3` looks fast (0.7 seconds a step).
 (3) A single piece above 4 GiB came back wrong across nodes. oneCCL prints
@@ -521,9 +577,31 @@ for the card, and two seconds later.
 
 | Node | The gradient in one piece (1,093,434,943 values, 4,171 MB) | The same as 167 pieces of 25 MB | One piece just under and over 2 GiB and 4 GiB |
 |---|---|---|---|
-| eight cards (ac032) | every value right on all 8 processes, 3 passes; the call returns after 4.7 to 4.9 s | every value right, 3 passes; 4.6 to 5.3 s | every value right, 2 passes each |
-| four cards (ac081) | every value right on all 4, 3 passes; the call returns at once (0.00 s) | every value right, 3 passes | every value right, 2 passes each |
-| two cards (ac097) | every value right on both, 3 passes; the call returns at once | every value right, 3 passes | every value right, 2 passes each |
+| eight cards, no link (ac032) | every value right on all 8 processes, 3 passes; the call returns after 4.7 to 4.9 s | every value right, 3 passes; 4.6 to 5.3 s | every value right, 2 passes each |
+| four linked cards (ac081) | every value right on all 4, 3 passes; the call returns at once (0.00 s) | every value right, 3 passes | every value right, 2 passes each |
+| two linked cards (ac097) | every value right on both, 3 passes; the call returns at once | every value right, 3 passes | every value right, 2 passes each |
+
+Not in the table: four or two cards without a link, and every `gen4_fabric` node. A link of the
+run can land on any of them, so the proof is no longer left to a table.
+
+**Every job now proves the exchange on its own cards before it uses one piece.** Where the config
+says `ddp_bucket_mb: whole`, the trainer sends a test buffer as large as the gradient through
+one all-reduce when it starts, compares every value on every process (the same arithmetic as
+`scripts/exchange_check.py`, three readings) and lets the processes vote
+(`settle_bucket_setting` in `train/dist.py`). By the standalone check's timings that is ten to
+fifteen seconds on eight cards; inside the trainer it has not been timed on the cluster yet.
+- Right everywhere: one line, `[train] exchange check: one piece of 1,093,434,943 values (4,171
+  MB) came back right in every value on all 8 processes`, and the gradient travels as one piece.
+- Wrong on any process: the same test in PyTorch's 25 MB pieces. If those are right, the setting
+  is set aside for that job on every process, the job trains with 25 MB pieces, says so
+  (`EXCHANGE CHECK FAILED`, and `set aside` in the line about the pieces), and leaves a file
+  `EXCHANGE_WRONG` in the run folder with the node's name. If the pieces are wrong too, the job
+  stops: nothing those cards exchange could be trusted.
+- A group with processes on more than one node is refused the setting before any exchange.
+- The tests damage a test exchange on purpose (handed in damaged by one process, and damaged on
+  one process alone after the exchange) and require every process to reach the same verdict:
+  `scripts/test_exchange_check.py` [5] to [11], and `scripts/test_ddp.py` [6d] for a whole
+  training run that sets the setting aside and ends on the same weights.
 
 - The check was shown to see what it is there for, on the eight-card node at full size: with one
   process's buffer corrupted on purpose in its last thousandth (values 1,092,341,509 to
@@ -533,9 +611,9 @@ for the card, and two seconds later.
   buffer right afterwards is still right: the reading waits for the exchange. So the 0.085
   seconds of the two-node test (call plus two values read) is the cost of the exchange there.
 - This is the proof the one-piece setting lacked, and with it the setting went back into
-  `configs/ultra_pvc.yaml` at 15:40 CST the same day. It holds for one node of each kind. Across
-  nodes nothing is proven, and one piece of this size is known to come back wrong there: a group
-  that spans nodes must not use the setting.
+  `configs/ultra_pvc.yaml` at 15:40 CST the same day. It holds for the three nodes in the table.
+  Across nodes nothing is proven, and one piece of this size is known to come back wrong there:
+  a group that spans nodes must not use the setting (the trainer now refuses it there).
 - What did not work in getting here. The first control at full size on a four-card node proved
   nothing: its job had been sent out with an empty node list (the submit script took the list
   from `sinfo`, and `sinfo` returned nothing at that moment; `sbatch --exclude=,ac089,ac024` is
@@ -556,9 +634,10 @@ for the card, and two seconds later.
 | 8 cards | 289 | 1,290 at the real run's 62,200 tokens per second (1,200 to 1,230 in the short tests) |
 | 1 H100 (64 GB) | 141 | 930 |
 
-Up to four cards the price per token is the H100's, without the wait. Eight cards cost about 40%
-more per token, because each of the eight gives 64% of what it gives alone: the eight-card job
-buys speed, not economy. (These notes first said 780 SU per billion for eight cards. That figure
+Up to four cards the price per token is the H100's, without the wait (measured on nodes whose
+cards are linked; two or four cards without a link have not been measured). Eight cards cost
+about 40% more per token, because each of the eight gives 64% of what it gives alone on nodes
+that have no link: the eight-card job buys speed, not economy. (These notes first said 780 SU per billion for eight cards. That figure
 took eight cards for eight times one card and was written before the eight-card speed was
 measured.)
 

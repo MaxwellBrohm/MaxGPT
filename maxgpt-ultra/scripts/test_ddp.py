@@ -7,13 +7,15 @@ disjoint slice whose union is exactly what one process would have read; fp16 los
 under DDP matches fp32 DDP bit for bit; the sharded DPO reference precompute matches the
 single-process one; a GUI pause (stop file seen by rank 0 only) stops every rank cleanly; a
 run that stops and continues with a different number of ranks ends with the same weights; the
-size of the pieces the gradient travels in is the config's and changes no weight.
+size of the pieces the gradient travels in is the config's and changes no weight; one piece for
+the whole gradient is used only after a test exchange of that size came back right.
 
 Run from maxgpt-ultra/:  ../venv/bin/python scripts/test_ddp.py
 """
 import copy
 import json
 import os
+import platform
 import subprocess
 import sys
 
@@ -145,7 +147,15 @@ def worker(mode: str) -> None:
             extra = {"ddp_bucket_mb": "whole"}
         if opt == "bucketsmall":                                            # many small pieces
             extra = {"ddp_bucket_mb": SMALL_BUCKET_MB}
-        plain = ("", "shares", "auto", "anneal", "bucketwhole", "bucketsmall")
+        if opt == "bucketaside":                                            # one piece asked for, and the test exchange of one
+            extra = {"ddp_bucket_mb": "whole"}                              # piece comes back damaged on rank 1 alone
+            real = D.prove_exchange
+
+            def damaged(n, dev, mb):
+                hit = (lambda bufs: bufs[-1][-3:].add_(1.0)) if (mb == 0 and info["rank"] == 1) else None
+                return real(n, dev, mb, settle=0.05, spoil=hit)
+            D.prove_exchange = damaged
+        plain = ("", "shares", "auto", "anneal", "bucketwhole", "bucketsmall", "bucketaside")
         w, step = run_pretrain(out, prec, optimizer=("adamw" if opt in plain else opt), extra=extra)
         res = {"weights": w, "step": step, **LAST}
     elif mode == "switch-1to2":          # one process trained the first steps in this folder; two ranks carry on
@@ -416,6 +426,37 @@ def main() -> None:
         raise AssertionError(f"ddp_bucket_mb {bad!r} was accepted")
     print(f"  gradient {grad:,} bytes: {len(a['buckets'])} piece(s) by default, {len(w0['buckets'])} with whole, "
           f"{len(t0['buckets'])} with {SMALL_BUCKET_MB} MB; all three end on the same weights bit for bit ✓")
+
+    print("\n[6d] one piece is used only after a test exchange of the gradient's size came back right on these processes")
+    proved = (f"[train] exchange check: one piece of {grad // 4:,} values ({grad / 2 ** 20:,.0f} MB) came back right in every value "
+              f"on all 2 processes (the exchange took ")
+    assert proved in said and said.index(proved) < said.index(line), f"the trainer did not test the exchange before using one piece:\n{said[-1500:]}"
+    for name, text in (("PyTorch's own size", text3), ("a small size", torchrun("pretrain-fp32-bucketsmall"))):
+        assert "exchange check" not in text.lower(), f"a run with {name} has nothing to prove and should test nothing"
+    assert not os.path.exists(os.path.join(OUT, "pretrain-fp32-bucketwhole", "EXCHANGE_WRONG")), "a marker was left by an exchange that was right"
+    os.makedirs(os.path.join(OUT, "pretrain-fp32-bucketaside"), exist_ok=True)
+    with open(os.path.join(OUT, "pretrain-fp32-bucketaside", "EXCHANGE_WRONG"), "w", encoding="utf-8") as f:
+        f.write("what an earlier job of the run found on another node\n")   # the file is a record: a new line must not replace it
+    said = torchrun("pretrain-fp32-bucketaside")                           # the test exchange comes back damaged on rank 1 alone
+    s0, s1 = load_ranks("pretrain-fp32-bucketaside")
+    assert s0["cap"] == s1["cap"] == 25 * 2 ** 20, f"with one piece set aside DDP should keep its own 25 MB, not {s0['cap']} and {s1['cap']} bytes"
+    for other, name in ((s0, "rank 0"), (s1, "rank 1")):
+        try:
+            same_weights(other["weights"], a["weights"], exact=True)
+        except AssertionError as e:
+            raise AssertionError(f"one piece set aside, {name}: the weights differ from the run with PyTorch's own size ({e})")
+    assert "[train] EXCHANGE CHECK FAILED: one piece of" in said and "came back with wrong values on 1 of 2 processes" in said, said[-1500:]
+    assert proved not in said, "the trainer said the exchange was right when it was not"
+    told = "MB (ddp_bucket_mb: whole, set aside: the test exchange of one piece was not exact)"
+    assert f"in pieces of up to 25 {told}" in said, f"the trainer did not say that it set the setting aside:\n{said[-1500:]}"
+    with open(os.path.join(OUT, "pretrain-fp32-bucketaside", "EXCHANGE_WRONG"), encoding="utf-8") as f:
+        marker = f.read()
+    assert marker.startswith("what an earlier job of the run found on another node\n") and marker.count("\n") == 2, \
+        f"the marker should keep what earlier jobs wrote and add one line:\n{marker}"
+    assert f", 2 processes: one piece of {grad // 4:,} values came back with wrong values" in marker \
+        and marker.rstrip().endswith("(ddp_bucket_mb: whole set aside)") and f" on {platform.node().split('.')[0]}, " in marker, marker
+    print(f"  right: one piece, said before use; damaged on one rank: both ranks train with 25 MB pieces to the same weights, "
+          f"and the run folder holds a marker ✓")
 
     print("\n[7] pause: stop file seen by rank 0 only -> every rank exits cleanly")
     text = torchrun("pause")

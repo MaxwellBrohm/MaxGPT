@@ -35,6 +35,17 @@ is not for a group that spans nodes). A second eight-card node, ac068, has a car
 is on the list in `slurm/env.sh` with ac024 and ac089, which leaves ac028 and ac032 for an
 eight-card link. Two whole four-card nodes as one group of eight are being measured (their cards
 exchange a gradient about fifty times faster than an eight-card node's).
+**4 Dec, evening.** The Intel nodes are of three kinds: cards linked to each other, cards without
+a link, and older nodes that do not say. Slurm names the kind in each node's features, and the
+count of cards does not tell it (field notes, section 11). The proof of 15:30 covered a linked
+four-card node, a linked two-card node and an eight-card node without a link. The second two-node
+test was given one node of each kind, and its process group died while forming: nothing was
+measured, and the test is queued again on two nodes of one kind. Because a link of the run can
+land on a kind nobody has tested, the trainer now proves the exchange on its own cards at every
+start before it sends the gradient as one piece: a test buffer of the gradient's size, every
+value compared on every card. If a value is wrong it trains with 25 MB pieces, as the run did
+until now, and leaves a file `EXCHANGE_WRONG` in the run folder; a group that spans nodes is
+refused the setting (`settle_bucket_setting` in `train/dist.py`).
 Before that: access works, the sources are downloaded (476 GB), the tokenizer, the proxy shards
 and the chat data are built, and the first 35.3B tokens of the long run's shards exist (353
 shards; the build was stopped there on purpose, see 5.1). Four of the eleven proxy runs finished

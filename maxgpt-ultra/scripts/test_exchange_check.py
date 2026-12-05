@@ -1,9 +1,16 @@
-"""Tests scripts/exchange_check.py on the CPU (gloo backend, three processes on this machine).
+"""Tests scripts/exchange_check.py on the CPU (gloo backend, three processes on this machine),
+and the use the trainer makes of it (settle_bucket_setting in train/dist.py).
 
 What it has to hold the checker to: a clean exchange passes on every process; a buffer that one
 process corrupted at its head, its middle or its far end is reported by every process, with the
 positions, across the borders of the chunks the comparison works in, for one piece and for
 pieces; and the exit code says so.
+
+What it has to hold the trainer's check to: "whole" (the gradient as one piece) comes back only
+after a test exchange of the gradient's size came back right on every process; a wrong one piece
+with right 25 MB pieces sets the setting aside on EVERY process, also when one process alone saw
+the damage; wrong pieces as well stop the job; a group that spans nodes is refused before any
+exchange; and any other setting passes through untouched and untested.
 
     python scripts/test_exchange_check.py
 """
@@ -29,16 +36,20 @@ def free_port() -> int:
     return port
 
 
-def group(n: int, *args: str):
+def launch(n: int, argv: list, per_node: int = 0):
     """n workers with the environment torchrun would give them (torchrun's own launcher stalls on
-    macOS). Returns ([exit codes], [output per worker])."""
+    macOS); `per_node` of them say they share a node (all of them unless given). Returns
+    ([exit codes], [output per worker])."""
     port = free_port()
     procs = []
     for r in range(n):
-        env = dict(os.environ, RANK=str(r), LOCAL_RANK=str(r), WORLD_SIZE=str(n), LOCAL_WORLD_SIZE=str(n),
-                   MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), OMP_NUM_THREADS="2")
-        procs.append(subprocess.Popen([sys.executable, os.path.join(ROOT, "scripts", "exchange_check.py"), *args],
-                                      env=env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+        local = per_node or n
+        env = dict(os.environ, RANK=str(r), LOCAL_RANK=str(r % local), WORLD_SIZE=str(n), LOCAL_WORLD_SIZE=str(local),
+                   MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), OMP_NUM_THREADS="2", PYTHONUNBUFFERED="1")
+        if sys.platform == "darwin":
+            env["GLOO_SOCKET_IFNAME"] = "lo0"
+        procs.append(subprocess.Popen([sys.executable, *argv], env=env, cwd=ROOT, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True))
     outs, codes = [], []
     for p in procs:
         try:
@@ -46,10 +57,65 @@ def group(n: int, *args: str):
         except subprocess.TimeoutExpired:
             for q in procs:
                 q.kill()
-            raise AssertionError(f"a worker did not finish: exchange_check.py {' '.join(args)}")
+            raise AssertionError(f"a worker did not finish: {' '.join(argv[-3:])}")
         outs.append(out)
         codes.append(p.returncode)
     return codes, outs
+
+
+def group(n: int, *args: str):
+    """n processes of scripts/exchange_check.py as one group."""
+    return launch(n, [os.path.join(ROOT, "scripts", "exchange_check.py"), *args])
+
+
+MODEL_IN, MODEL_OUT = 4000, 5000                    # the workers' model: 20,005,000 values, 76 MB, four pieces of 25 MB
+GRAD = MODEL_IN * MODEL_OUT + MODEL_OUT
+
+
+def worker(mode: str) -> None:
+    """One process of a group that asks train/dist.py what `ddp_bucket_mb` it may use. The mode
+    says which test exchange is damaged, and how: "onewrong:1" is process 1 handing in a damaged
+    buffer for the one piece (every process then sees a wrong sum), "spoiled:2" a result that is
+    damaged on process 2 alone, "bothwrong" and "spoiledboth" the same for the 25 MB pieces too."""
+    sys.path.insert(0, ROOT)
+    from train import dist as D
+    info = D.init_distributed("cpu")
+    rank = info["rank"]
+    kind, _, who = mode.partition(":")
+    who = int(who) if who else -1
+    torch.manual_seed(0)
+    model = torch.nn.Linear(MODEL_IN, MODEL_OUT)
+    calls = []
+    real = D.prove_exchange
+
+    def far_end(bufs) -> None:                      # the last thousandth of the last buffer, where the two-node test found it
+        b = bufs[-1]
+        k = max(1, b.numel() // 1000)
+        b[b.numel() - k:] += 1.0
+
+    def prove(n, dev, mb):
+        calls.append((n, mb))
+        hit = far_end if rank == who else None
+        if kind in ("onewrong", "bothwrong"):
+            return real(n, dev, mb, settle=0.05, tamper=hit if (mb == 0 or kind == "bothwrong") else None)
+        if kind in ("spoiled", "spoiledboth"):
+            return real(n, dev, mb, settle=0.05, spoil=hit if (mb == 0 or kind == "spoiledboth") else None)
+        return real(n, dev, mb, settle=0.05)
+
+    setting = {"number": 40, "unset": None, "other": "25"}.get(kind, " Whole " if kind == "spelled" else "whole")
+    try:
+        got = D.settle_bucket_setting(model, setting, prove=prove)
+        print(f"[w{rank}] RESULT {got!r} after {len(calls)} test exchange(s) {calls}", flush=True)
+    except RuntimeError as e:
+        print(f"[w{rank}] RAISED {e} | after {len(calls)} test exchange(s) {calls}", flush=True)
+    D.cleanup()
+
+
+def settle(n: int, mode: str, per_node: int = 0):
+    """n workers (above) as one group; returns their outputs after checking that all of them left cleanly."""
+    codes, outs = launch(n, [os.path.abspath(__file__), "--worker", mode], per_node=per_node)
+    assert codes == [0] * n, (mode, codes, [o[-1200:] for o in outs])
+    return outs
 
 
 def test_units() -> None:
@@ -113,6 +179,24 @@ def test_units() -> None:
     assert not X.any_wrong([ok, ok, ok])
     for readings in ([bad, ok, ok], [ok, bad, ok], [ok, ok, bad]):
         assert X.any_wrong(readings), readings
+    # the borders of the pieces
+    assert X.cuts(10) == [(0, 10)] and X.cuts(10, 0) == [(0, 10)], X.cuts(10)
+    assert X.cuts(10, 4) == [(0, 4), (4, 8), (8, 10)] and X.cuts(8, 4) == [(0, 4), (4, 8)] and X.cuts(3, 5) == [(0, 3)]
+    # several buffers as one run of positions: nothing wrong, damage in one piece, damage in two
+    world, borders = 3, X.cuts(2500, 1000)
+    def pieces():
+        return [(lo, X.expected(torch, lo, hi, world, CPU)) for lo, hi in borders]
+    res = X.compare_parts(torch, pieces(), world, chunk=300)
+    assert res == {"bad": 0, "first": None, "last": None, "sample": None, "n": 2500}, res
+    parts = pieces()
+    parts[1][1][7:9] += 1.0                                     # positions 1,007 and 1,008
+    res = X.compare_parts(torch, parts, world, chunk=300)
+    assert (res["bad"], res["first"], res["last"], res["sample"][0]) == (2, 1007, 1008, 1007), res
+    parts[2][1][499] -= 2.0                                     # and the very last position, 2,499
+    parts[0][1][0:3] += 1.0                                     # and the first three
+    res = X.compare_parts(torch, parts, world, chunk=300)
+    assert (res["bad"], res["first"], res["last"], res["sample"][0], res["n"]) == (6, 0, 2499, 0, 2500), res
+    assert res["sample"][1] == res["sample"][2] + 1.0, res
 
 
 def test_group() -> None:
@@ -164,7 +248,108 @@ def test_group() -> None:
     assert codes == [0, 0] and outs[0].count("every value right on every process") == 2, (codes, outs[0])
 
 
+def results(outs: list) -> list:
+    """The RESULT or RAISED line of each worker, without its "[wN] " prefix."""
+    got = []
+    for r, text in enumerate(outs):
+        lines = [l for l in text.splitlines() if l.startswith(f"[w{r}] ")]
+        assert len(lines) == 1, (r, text[-1500:])
+        got.append(lines[0][len(f"[w{r}] "):])
+    return got
+
+
+def test_trainer_check() -> None:
+    sys.path.insert(0, ROOT)
+    from train import dist as D
+
+    print("[5] the trainer's side: what counts as a group across nodes, and how large its gradient is")
+    for env, want in [({"WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "4"}, True), ({"WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8"}, False),
+                      ({"WORLD_SIZE": "8"}, False), ({}, False), ({"WORLD_SIZE": "2", "LOCAL_WORLD_SIZE": "1"}, True),
+                      ({"WORLD_SIZE": "1", "LOCAL_WORLD_SIZE": "1"}, False)]:
+        assert D.spans_nodes(env) is want, (env, D.spans_nodes(env))
+    lin = torch.nn.Linear(MODEL_IN, MODEL_OUT)
+    assert D.gradient_values(lin) == GRAD == 20_005_000, D.gradient_values(lin)
+    lin.weight.requires_grad_(False)                             # a frozen tensor has no gradient to send
+    assert D.gradient_values(lin) == MODEL_OUT, D.gradient_values(lin)
+    assert D.gradient_values(torch.nn.Linear(10, 10).double()) == 220, "110 float64 values are 880 bytes, 220 float32 values"
+    half = torch.nn.Module()
+    half.p = torch.nn.Parameter(torch.zeros(3, dtype=torch.float16))
+    assert D.gradient_values(half) == 2, "6 bytes need 2 float32 values, not 1"
+    def never(*a, **k):
+        raise AssertionError("a single process has no exchange to test")
+    assert D.settle_bucket_setting(torch.nn.Linear(4, 4), "whole", prove=never) == "whole"
+    assert D.settle_bucket_setting(torch.nn.Linear(4, 4), 40, prove=never) == 40
+
+    size = f"one piece of {GRAD:,} values (76 MB)"
+    one, both = [(GRAD, 0.0)], [(GRAD, 0.0), (GRAD, 25.0)]
+    print("[6] three processes, a clean exchange: 'whole' comes back on every process after one test of the gradient's size")
+    for mode in ("clean", "spelled"):
+        outs = settle(3, mode)
+        want = "RESULT 'whole'" if mode == "clean" else "RESULT ' Whole '"
+        assert results(outs) == [f"{want} after 1 test exchange(s) {one}"] * 3, results(outs)
+        said = [l for l in "".join(outs).splitlines() if l.startswith("[train")]
+        assert len(said) == 1 and said[0].startswith(f"[train] exchange check: {size} came back right in every value on all 3 processes "
+                                                     f"(the exchange took ") and said[0].endswith("so the gradient travels as one piece"), said
+        assert said[0] in outs[0], "the line is the first process's to say"
+
+    k_one = GRAD // 1000
+    last_piece = GRAD - 3 * (25 * 2 ** 20 // 4)
+    k_piece = last_piece // 1000
+    wrong_one = (f"EXCHANGE CHECK, {size}: read at once: {k_one:,} of {GRAD:,} values WRONG, from position {GRAD - k_one:,} to "
+                 f"{GRAD - 1:,} (at {GRAD - k_one:,}: ")
+    wrong_pieces = (f"EXCHANGE CHECK, 4 pieces of 25 MB: read at once: {k_piece:,} of {GRAD:,} values WRONG, from position "
+                    f"{GRAD - k_piece:,} to {GRAD - 1:,} (at {GRAD - k_piece:,}: ")
+    print("[7] process 1 hands in a damaged buffer for the one piece: every process sets 'whole' aside and says where the damage is")
+    outs = settle(3, "onewrong:1")
+    assert results(outs) == [f"RESULT None after 2 test exchange(s) {both}"] * 3, results(outs)
+    for r, text in enumerate(outs):
+        assert f"[train r{r}] {wrong_one}" in text, (r, text[-1500:])
+        assert "4 pieces of 25 MB:" not in text, "the pieces were right: no process has anything to say about them"
+    aside = (f"[train] EXCHANGE CHECK FAILED: {size} came back with wrong values on 3 of 3 processes. The same values in 4 pieces "
+             f"of 25 MB came back right on all of them, so ddp_bucket_mb: whole is set aside for this job and the gradient travels "
+             f"in pieces of 25 MB.")
+    assert aside in outs[0] and "exchange check: one piece" not in "".join(outs), outs[0][-1500:]
+    assert "EXCHANGE CHECK FAILED" not in outs[1] + outs[2], "the verdict is the first process's to give, once"
+
+    print("[8] the one piece comes back damaged on process 2 alone: all three still set 'whole' aside, and only process 2 names it")
+    outs = settle(3, "spoiled:2")
+    assert results(outs) == [f"RESULT None after 2 test exchange(s) {both}"] * 3, results(outs)
+    assert f"[train r2] {wrong_one}" in outs[2], outs[2][-1500:]
+    assert "EXCHANGE CHECK, one piece" not in outs[0] + outs[1], "a process that read nothing wrong has no positions to give"
+    assert aside.replace("on 3 of 3 processes", "on 1 of 3 processes") in outs[0], outs[0][-1500:]
+
+    print("[9] the 25 MB pieces come back wrong as well: every process stops, with the count of both tests")
+    outs = settle(3, "bothwrong:0")
+    stop = (f"RAISED the exchange between these cards is not exact: {size} came back wrong on 3 of 3 processes and pieces of 25 MB "
+            f"on 3. Nothing trained here could be trusted. | after 2 test exchange(s) {both}")
+    assert results(outs) == [stop] * 3, results(outs)
+    for r, text in enumerate(outs):
+        assert f"[train r{r}] {wrong_one}" in text and f"[train r{r}] {wrong_pieces}" in text, (r, text[-1500:])
+    assert "set aside" not in "".join(outs)
+    outs = settle(3, "spoiledboth:1")
+    assert results(outs) == [stop.replace("on 3 of 3 processes", "on 1 of 3 processes").replace("pieces of 25 MB on 3.", "pieces of 25 MB on 1.")] * 3, results(outs)
+    assert f"[train r1] {wrong_pieces}" in outs[1] and "EXCHANGE CHECK, 4 pieces" not in outs[0] + outs[2], outs[1][-1500:]
+
+    print("[10] a group with processes on two nodes: 'whole' is refused on every process before any exchange")
+    outs = settle(4, "clean", per_node=2)
+    refused = ("RAISED ddp_bucket_mb: whole is for one node, and this group of 4 processes has 2 on this one: across nodes one piece "
+               "above 4 GiB came back wrong (docs/aces_field_notes.md, section 11). Take the setting out of the config for this run. "
+               "| after 0 test exchange(s) []")
+    assert results(outs) == [refused] * 4, results(outs)
+
+    print("[11] any other setting passes through untouched and untested, across nodes too")
+    for mode, want in (("number", "40"), ("unset", "None"), ("other", "'25'")):
+        for per_node in (0, 1):
+            outs = settle(2, mode, per_node=per_node)
+            assert results(outs) == [f"RESULT {want} after 0 test exchange(s) []"] * 2, (mode, per_node, results(outs))
+            assert "[train" not in "".join(outs)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--worker":
+        worker(sys.argv[2])
+        sys.exit(0)
     test_units()
     test_group()
+    test_trainer_check()
     print("ALL CHECKS PASSED")

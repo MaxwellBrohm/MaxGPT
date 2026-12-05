@@ -311,7 +311,11 @@ class Trainer:
                                                    "momentum": tcfg.get("muon_momentum", 0.95)},
                                         embed_wd=self.embed_wd)
         _enable_fast_math()
-        self.net = D.wrap_ddp(self.model, bucket_mb=tcfg.get("ddp_bucket_mb"))   # DDP wrapper (or the model itself)
+        # "whole" (the gradient as one piece) is used only where a test exchange on this job's own cards has
+        # just come back right in every value; where it has not, PyTorch's 25 MB pieces carry the gradient
+        asked = tcfg.get("ddp_bucket_mb")
+        self.bucket_mb = D.settle_bucket_setting(self.model, asked)
+        self.net = D.wrap_ddp(self.model, bucket_mb=self.bucket_mb)   # DDP wrapper (or the model itself)
         self._ddp = self.net is not self.model
         self._grads_bound = False    # DDP: True once .grad tensors are views into the all-reduce buckets
         # torch.compile fuses kernels for a large throughput win (CUDA only). It shares params
@@ -338,10 +342,17 @@ class Trainer:
                   f"gpus={self.world} micro_batch={self.micro_batch}/gpu grad_accum={ga_total} total "
                   f"({'shares ' + str(self.rank_shares) if self.rank_shares else str(self.grad_accum) + '/gpu'}) "
                   f"-> {self.tokens_per_step:,} tokens/step", flush=True)
-            if self._ddp and tcfg.get("ddp_bucket_mb") not in (None, ""):
+            if self._ddp and asked not in (None, ""):
                 # what DDP itself holds, so the log shows the setting reached it
+                aside = "" if self.bucket_mb == asked else ", set aside: the test exchange of one piece was not exact"
                 print(f"[train] the gradient travels between the cards in pieces of up to "
-                      f"{self.net.bucket_bytes_cap / 2 ** 20:,.0f} MB (ddp_bucket_mb: {tcfg.get('ddp_bucket_mb')})", flush=True)
+                      f"{self.net.bucket_bytes_cap / 2 ** 20:,.0f} MB (ddp_bucket_mb: {asked}{aside})", flush=True)
+                if aside:
+                    # a marker for whoever watches the run: this node's exchange of one large piece is wrong
+                    with open(os.path.join(out_dir, "EXCHANGE_WRONG"), "a", encoding="utf-8") as f:
+                        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} on {platform.node().split('.')[0]}, {self.world} "
+                                f"processes: one piece of {D.gradient_values(self.model):,} values came back with wrong "
+                                f"values; this job trains with 25 MB pieces (ddp_bucket_mb: {asked} set aside)\n")
 
     def _make_fwd(self):
         """Compile self.net with the next available mode; eager if none left."""

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import time
 
 import torch
 import torch.distributed as dist
@@ -134,10 +135,108 @@ def bucket_cap_mb(model: torch.nn.Module, setting):
     return float(setting)
 
 
+def spans_nodes(environ=None) -> bool:
+    """True when this process group has processes on more than one node. torchrun gives every
+    process WORLD_SIZE (all of them) and LOCAL_WORLD_SIZE (those on its own node)."""
+    env = os.environ if environ is None else environ
+    world = int(env.get("WORLD_SIZE", "1"))
+    return world > int(env.get("LOCAL_WORLD_SIZE", world))
+
+
+def gradient_values(model: torch.nn.Module) -> int:
+    """The gradient of `model` as a number of float32 values: what one DDP bucket for all of it holds."""
+    total = sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
+    return max(1, -(-total // 4))
+
+
+def prove_exchange(n_values: int, device, pieces_mb: float = 0.0, settle: float = 1.0, tamper=None, spoil=None) -> dict:
+    """One test exchange between the processes of this group: `n_values` float32 values through
+    one all-reduce (pieces_mb 0) or through pieces of that many MB, and every value of what comes
+    back compared with the sum it has to be (scripts/exchange_check.py has the arithmetic and its
+    own tests). `failed` is on how many processes a value was wrong, the same number on every
+    process; `wrong_here` and `mine` are what this process found. `tamper` and `spoil` are for tests."""
+    from scripts import exchange_check as X
+    dev = torch.device(device)
+
+    def wait() -> None:
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+        elif dev.type == "xpu":
+            torch.xpu.synchronize()
+
+    per = max(1, int(pieces_mb * 2 ** 20) // 4) if pieces_mb else 0
+    res = X.one_exchange(torch, dist, dev, rank(), world_size(), n_values, per=per, settle=settle,
+                         tamper=tamper, spoil=spoil, wait=wait, barrier=barrier)
+    now, waited, later = res["readings"]
+    mine = (f"read at once: {X.describe(now)}; after waiting for the card: {X.describe(waited)}; "
+            f"{settle:g} s later: {X.describe(later)}")
+    empty = getattr(getattr(torch, dev.type, None), "empty_cache", None)    # the test buffers go back to the card
+    if callable(empty):
+        empty()
+    return {"failed": res["failed"], "secs": res["secs"], "pieces": res["pieces"],
+            "wrong_here": X.any_wrong(res["readings"]), "mine": mine}
+
+
+def settle_bucket_setting(model: torch.nn.Module, setting, say=None, prove=None, environ=None):
+    """The `ddp_bucket_mb` this process group really uses. Everything but "whole" comes back as
+    it is. "whole" (the gradient as one piece of several GB) comes back only where it has just
+    been shown to be exact, on the very cards of this job:
+
+    - A group with processes on more than one node: RuntimeError. One piece above 4 GiB came back
+      wrong across nodes on 4 Dec 2026 (docs/aces_field_notes.md, section 11); the setting is for
+      one node.
+    - Otherwise every process sends a test buffer as large as the gradient through one all-reduce
+      and compares every value of what comes back (prove_exchange). Right on every process ->
+      "whole".
+    - Wrong on any process -> the same test in PyTorch's own pieces of 25 MB. Right -> None: DDP
+      keeps its 25 MB, the job trains a little slower and says so. Wrong as well -> RuntimeError,
+      because nothing these cards exchange could be trusted.
+
+    The processes vote, so all of them reach the same answer. Not distributed -> the setting as
+    it is (there is no exchange). Why per job: the proof made by hand covered one node of three
+    kinds, and the cluster turned out to have more kinds than that."""
+    if not is_distributed() or not isinstance(setting, str) or setting.strip().lower() != "whole":
+        return setting
+    say = say or (lambda line: print(line, flush=True))
+    world = world_size()
+    if spans_nodes(environ):
+        env = os.environ if environ is None else environ
+        raise RuntimeError(f"ddp_bucket_mb: whole is for one node, and this group of {world} processes has "
+                           f"{env.get('LOCAL_WORLD_SIZE')} on this one: across nodes one piece above 4 GiB came back wrong "
+                           f"(docs/aces_field_notes.md, section 11). Take the setting out of the config for this run.")
+    prove = prove or prove_exchange
+    dev = next(model.parameters()).device
+    n = gradient_values(model)
+    size = f"{n:,} values ({n * 4 / 2 ** 20:,.0f} MB)"
+    t0 = time.time()
+    one = prove(n, dev, 0.0)
+    if one["failed"] == 0:
+        if is_main():
+            say(f"[train] exchange check: one piece of {size} came back right in every value on all {world} "
+                f"processes (the exchange took {one['secs']:.2f} s, the check {time.time() - t0:.1f} s), "
+                f"so the gradient travels as one piece")
+        return setting
+    if one["wrong_here"]:
+        say(f"[train r{rank()}] EXCHANGE CHECK, one piece of {size}: {one['mine']}")
+    pieces = prove(n, dev, 25.0)
+    if pieces["failed"] == 0:
+        if is_main():
+            say(f"[train] EXCHANGE CHECK FAILED: one piece of {size} came back with wrong values on {one['failed']} of "
+                f"{world} processes. The same values in {pieces['pieces']} pieces of 25 MB came back right on all of them, "
+                f"so ddp_bucket_mb: whole is set aside for this job and the gradient travels in pieces of 25 MB.")
+        return None
+    if pieces["wrong_here"]:
+        say(f"[train r{rank()}] EXCHANGE CHECK, {pieces['pieces']} pieces of 25 MB: {pieces['mine']}")
+    raise RuntimeError(f"the exchange between these cards is not exact: one piece of {size} came back wrong on "
+                       f"{one['failed']} of {world} processes and pieces of 25 MB on {pieces['failed']}. "
+                       f"Nothing trained here could be trusted.")
+
+
 def wrap_ddp(model: torch.nn.Module, bucket_mb=None):
     """DDP-wrap `model` when distributed; returns the module to run forward/backward through.
     Parameters are shared with `model`, so the optimizer / checkpoints keep using `model`.
-    `bucket_mb` is the config's `ddp_bucket_mb` (see bucket_cap_mb)."""
+    `bucket_mb` is the config's `ddp_bucket_mb` (see bucket_cap_mb), after settle_bucket_setting
+    has had its say about "whole"."""
     if not is_distributed():
         return model
     from torch.nn.parallel import DistributedDataParallel as DDP

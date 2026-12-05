@@ -27,7 +27,11 @@ field, rank:part:one or rank:part:pieces, does it in that one of the two modes o
 
 Exit code 0 when every value of every result was right at all three readings, 1 when any was
 not, 2 for a bad argument.
-On a machine without Intel GPUs it runs on the CPU with the gloo backend (for its own tests)."""
+On a machine without Intel GPUs it runs on the CPU with the gloo backend (for its own tests).
+
+The trainer makes the same check on its own cards before it sends its gradient as one piece
+(settle_bucket_setting in train/dist.py calls one_exchange below), so nothing here may need more
+than the standard library before main() runs."""
 import argparse
 import datetime
 import os
@@ -129,6 +133,65 @@ def describe(res: dict) -> str:
             f"(at {i:,}: {got:g} where {want:g} was due)")
 
 
+def cuts(n: int, per: int = 0) -> list:
+    """The borders of the pieces `n` values travel in: one piece (per == 0) or pieces of `per` values."""
+    if per <= 0:
+        return [(0, n)]
+    return [(s, min(n, s + per)) for s in range(0, n, per)]
+
+
+def compare_parts(torch, parts, world: int, chunk: int = 0) -> dict:
+    """compare() over several buffers that together are one run of positions: `parts` is a list of
+    (position of the buffer's first value, buffer)."""
+    tot = {"bad": 0, "first": None, "last": None, "sample": None, "n": 0}
+    for off, b in parts:
+        r = compare(torch, b, world, offset=off, chunk=chunk)
+        tot["n"] += r["n"]
+        if r["bad"]:
+            tot["bad"] += r["bad"]
+            if tot["first"] is None:
+                tot["first"] = off + r["first"]
+                tot["sample"] = (off + r["sample"][0], r["sample"][1], r["sample"][2])
+            tot["last"] = off + r["last"]
+    return tot
+
+
+def one_exchange(torch, dist, dev, rank: int, world: int, n: int, per: int = 0, settle: float = 2.0,
+                 chunk: int = 0, tamper=None, spoil=None, wait=None, barrier=None, bufs=None) -> dict:
+    """`n` float32 values through one all-reduce (per == 0) or one all-reduce per piece of `per`
+    values, every value of the result compared three times (three_readings), and a vote of all the
+    processes of the group. Every process of the group has to call this with the same sizes.
+
+    `tamper(bufs)` runs after the fill (--break and the tests corrupt a buffer there, which every
+    process then sees in the sum) and `spoil(bufs)` after the all-reduce (a test's stand-in for a
+    result that is damaged on one process only). `wait()` waits for the card, `barrier()` lines
+    the processes up before the clock starts, and `bufs` are buffers to use again (one per piece)
+    instead of new ones. Returns this process's three readings, on how many processes a value was
+    wrong (the same number everywhere), the seconds the all-reduce call(s) took, and the number of
+    pieces."""
+    wait = wait or (lambda: None)
+    borders = cuts(n, per)
+    if bufs is None:
+        bufs = [torch.empty(e - s, dtype=torch.float32, device=dev) for s, e in borders]
+    for (s, e), b in zip(borders, bufs):
+        fill(torch, b, rank, offset=s, chunk=chunk)
+    if tamper is not None:
+        tamper(bufs)
+    wait()
+    (barrier or dist.barrier)()
+    t0 = time.time()
+    for b in bufs:
+        dist.all_reduce(b, op=dist.ReduceOp.SUM)
+    secs = time.time() - t0
+    if spoil is not None:
+        spoil(bufs)
+    parts = [(s, b) for (s, e), b in zip(borders, bufs)]
+    readings = three_readings(lambda: compare_parts(torch, parts, world, chunk=chunk), wait, settle)
+    vote = torch.tensor([1.0 if any_wrong(readings) else 0.0], device=dev)
+    dist.all_reduce(vote, op=dist.ReduceOp.SUM)
+    return {"readings": readings, "failed": int(vote.item()), "secs": secs, "pieces": len(bufs)}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--sizes", default="grad", help="buffers to all-reduce in one piece, with commas between them")
@@ -200,70 +263,35 @@ def main() -> int:
 
     all_ok = True
 
-    def verdict(what: str, res3: list, secs: float) -> bool:
-        """Report three readings of one result on this process; every process votes (any_wrong)."""
-        now, waited, later = res3
-        vote = torch.tensor([1.0 if any_wrong(res3) else 0.0], device=dev)
-        dist.all_reduce(vote, op=dist.ReduceOp.SUM)
-        failed = int(vote.item())
-        if any_wrong(res3):
+    def report(what: str, res: dict) -> bool:
+        """Say what one exchange came to: every process that saw a wrong value, and the first process for all."""
+        now, waited, later = res["readings"]
+        if any_wrong(res["readings"]):
             say(f"FAILED {what}: read at once: {describe(now)}; after waiting for the card: {describe(waited)}; "
                 f"{args.settle:g} s later: {describe(later)}", everyone=True)
         if rank == 0:
-            state = "every value right on every process" if not failed else f"WRONG on {failed} of {world} processes"
-            say(f"{what}: {state} (the call returned after {secs:.2f} s)")
-        return failed == 0
-
-    def compare_all(parts) -> dict:
-        """compare() over several buffers that together are one run of positions."""
-        tot = {"bad": 0, "first": None, "last": None, "sample": None, "n": 0}
-        for off, b in parts:
-            r = compare(torch, b, world, offset=off, chunk=args.chunk)
-            tot["n"] += r["n"]
-            if r["bad"]:
-                tot["bad"] += r["bad"]
-                if tot["first"] is None:
-                    tot["first"] = off + r["first"]
-                    tot["sample"] = (off + r["sample"][0], r["sample"][1], r["sample"][2])
-                tot["last"] = off + r["last"]
-        return tot
-
-    def readings(parts) -> list:
-        return three_readings(lambda: compare_all(parts), wait_for_card, args.settle)
+            state = "every value right on every process" if not res["failed"] else f"WRONG on {res['failed']} of {world} processes"
+            say(f"{what}: {state} (the call returned after {res['secs']:.2f} s)")
+        return res["failed"] == 0
 
     for n in sizes:
         mb = n * 4 / 2 ** 20
-        big = torch.empty(n, dtype=torch.float32, device=dev)
+        big = [torch.empty(n, dtype=torch.float32, device=dev)]
         for rep in range(args.repeats):
-            fill(torch, big, rank, chunk=args.chunk)
-            if brk_mode in ("", "one"):
-                corrupt(big)
-            wait_for_card()
-            dist.barrier()
-            t0 = time.time()
-            dist.all_reduce(big, op=dist.ReduceOp.SUM)
-            secs = time.time() - t0
-            all_ok = verdict(f"one piece of {n:,} values ({mb:,.1f} MB), pass {rep + 1}", readings([(0, big)]), secs) and all_ok
+            res = one_exchange(torch, dist, dev, rank, world, n, settle=args.settle, chunk=args.chunk, wait=wait_for_card, bufs=big,
+                               tamper=(lambda bufs: corrupt(bufs[0])) if brk_mode in ("", "one") else None)
+            all_ok = report(f"one piece of {n:,} values ({mb:,.1f} MB), pass {rep + 1}", res) and all_ok
         del big
 
     if args.pieces_mb > 0 and sizes:
         n = sizes[0]
         per = max(1, int(args.pieces_mb * 2 ** 20) // 4)
-        cuts = [(s, min(n, s + per)) for s in range(0, n, per)]
-        bufs = [torch.empty(e - s, dtype=torch.float32, device=dev) for s, e in cuts]
+        bufs = [torch.empty(e - s, dtype=torch.float32, device=dev) for s, e in cuts(n, per)]
+        hit = {"head": 0, "middle": len(bufs) // 2, "tail": len(bufs) - 1}
         for rep in range(args.repeats):
-            for (s, e), b in zip(cuts, bufs):
-                fill(torch, b, rank, offset=s, chunk=args.chunk)
-            if brk_rank is not None and brk_mode in ("", "pieces"):
-                corrupt(bufs[{"head": 0, "middle": len(bufs) // 2, "tail": len(bufs) - 1}[brk_part]])
-            wait_for_card()
-            dist.barrier()
-            t0 = time.time()
-            for b in bufs:
-                dist.all_reduce(b, op=dist.ReduceOp.SUM)
-            secs = time.time() - t0
-            parts = [(s, b) for (s, e), b in zip(cuts, bufs)]
-            all_ok = verdict(f"{len(bufs)} pieces of {args.pieces_mb:g} MB ({n:,} values), pass {rep + 1}", readings(parts), secs) and all_ok
+            res = one_exchange(torch, dist, dev, rank, world, n, per=per, settle=args.settle, chunk=args.chunk, wait=wait_for_card, bufs=bufs,
+                               tamper=(lambda bs: corrupt(bs[hit[brk_part]])) if brk_rank is not None and brk_mode in ("", "pieces") else None)
+            all_ok = report(f"{len(bufs)} pieces of {args.pieces_mb:g} MB ({n:,} values), pass {rep + 1}", res) and all_ok
         del bufs
 
     dist.barrier()
