@@ -497,6 +497,15 @@ out of memory), through the real trainer, tokens per second:
   36,600 in the last three): 73% and 69% of four times one card, where the linked four give 88%.
   The exchange is the difference: 3.5 to 6.6 seconds a step there, under a tenth of a second
   with the link.
+- Four cards of an older node (ac012, `gen4_fabric`, 8 cores, six steps per setting, 5 Dec):
+  42,100 to 42,500 with one piece, 39,000 to 39,600 with 25 MB pieces. The trainer's own check
+  of the exchange took 8.8 seconds there (the exchange 4.4).
+- Chat fine-tuning (`scripts/sft.py`; a step is 32 windows, 65,536 tokens; with the mask that
+  keeps packed conversations apart a 48 GB card holds 2 windows a micro-step, 4 ran out of
+  memory): 7,400 tokens per second on one card and 20,400 on four linked cards (ac085, 5 Dec).
+  Two epochs of the chat data are 8,903 steps: about 22 hours on one card, about 8 on four
+  linked ones. A step this small pays for the exchange sixteen times as often per token as
+  pretraining does, so this is work for linked cards or for one card.
 - Where a step goes on eight cards (16.4 seconds; one time line per process and step, 4 Dec): 16
   micro-steps of 0.69 seconds, 4.6 seconds for the exchange of the gradient, 0.7 for the
   optimizer and 0.02 for clipping. The exchange is the part that does not shrink with more
@@ -606,6 +615,52 @@ had finished (the probe did not wait for the card before reading), whether 25 MB
 right over their whole length across nodes, and how fast the trainer is on two nodes. The
 trainer was not run: the job script started it only for a transport that passed the probe.
 
+**The third look answered those (5 Dec, 03:59 CST, job 2467115: two nodes of two linked cards,
+ac087 and ac097, four processes, 28 minutes).** oneCCL sees the pair as one system with its
+link ports healthy (`single_node: 0`, `host_rank_counts: 2 2`, `p2p_access: 1`). Every value
+compared on every process, three readings each (`scripts/exchange_check.py`); the control,
+one buffer damaged on purpose, was reported by all four:
+
+| Across the two nodes (`psm3`) | Result |
+|---|---|
+| the gradient as 167 pieces of 25 MB | every value right, 3 passes |
+| the gradient as 9 pieces of 512 MB | every value right, 2 passes |
+| one piece of 1,024 MB, of 2,048 MB (a little under and a little over), of 4,096 MB less 1,024 values | every value right |
+| one piece of 4,096 MB plus 1,024 values | **wrong: 939 million of 1,074 million values** |
+| the gradient as one piece (4,171 MB) | **wrong: 826 to 899 million of 1,093 million values**, 3 passes, and the same at all three readings |
+| the gradient as 25 MB pieces over `tcp` | right, and one piece wrong there as well |
+
+So the line is at 4 GiB exactly, the wrong values stay wrong (it is not a reading taken too
+early), and anything under the line is right. The first look had seen only the far end of the
+buffer and called it "wrong at the far end": most of it is wrong.
+
+The trainer itself, eight steps each, one time line per process and step:
+
+| Layout | A step | Tokens per second |
+|---|---|---|
+| one node, 2 linked cards (25 MB pieces) | 63 micro-steps 43.5 s, exchange 0.8 to 1.7 s, optimizer 0.7 s | 23,300 |
+| two nodes, 2 + 2 cards, 25 MB pieces | 31 micro-steps 21.0 s, **exchange 18.4 to 26.6 s**, optimizer 0.7 s | 25,500 |
+| two nodes, 2 + 2 cards, 512 MB pieces | 31 micro-steps 20.1 s, **exchange 1.5 to 1.9 s**, optimizer 0.7 s | 46,600 |
+
+- Four cards on two nodes give exactly twice two cards on one node, if the pieces are large.
+  With PyTorch's 25 MB pieces the exchange costs as much as all the computing and the second
+  node buys nothing. (By itself the same exchange of 167 pieces took 1.4 to 1.9 seconds; inside
+  DDP, where each piece goes out as the backward pass reaches it, it took ten times that.)
+- The micro-steps are a little faster with large pieces as well (0.65 seconds against 0.68),
+  as on one node.
+- The rule for a group that spans nodes: pieces well under 4 GiB and far above 25 MB; 512 MB is
+  measured. `ddp_bucket_mb: whole` stays refused there, since the whole gradient is 4,171 MB.
+- By the same arithmetic two nodes of four linked cards would take about 12.5 to 13 seconds a
+  step (16 micro-steps of 0.65 s, an exchange of 1.5 to 2 s, the optimizer), about 81,000 to
+  84,000 tokens per second against 68,100 for eight cards on a node without links. NOT measured:
+  the job that asks for two such nodes has waited more than a day (there are three, and they
+  are rarely whole).
+- Both runs on two nodes finished their steps and wrote their checkpoints, and then ended with
+  exit code 1: the launcher on the second node (`torch.distributed.run`) fails as the first
+  one closes the rendezvous. A job script that ran this for real would have to judge by the
+  checkpoint and not by the exit code, or start the workers without that launcher.
+- The cards of both nodes passed their check afterwards.
+
 **Is the exchange exact? On one node, yes, value for value** (`scripts/exchange_check.py`, 4 Dec,
 15:11 to 15:21 CST). Every process fills its buffer with whole numbers that depend on the
 position and on the process, the buffers are all-reduced, and every value of the result is
@@ -618,8 +673,9 @@ for the card, and two seconds later.
 | four linked cards (ac081) | every value right on all 4, 3 passes; the call returns at once (0.00 s) | every value right, 3 passes | every value right, 2 passes each |
 | two linked cards (ac097) | every value right on both, 3 passes; the call returns at once | every value right, 3 passes | every value right, 2 passes each |
 | four cards, no link (ac039, 4 Dec 20:32 CST) | every value right on all 4, 2 passes; the call returns after 3.8 to 3.9 s | every value right, 2 passes; 3.5 and 6.6 s | not run |
+| four cards on an older node (ac012, `gen4_fabric`, 5 Dec 04:10 CST) | every value right on all 4, 2 passes; 4.1 to 4.4 s | every value right, 2 passes; 3.5 and 3.8 s | not run |
 
-Not in the table: two cards without a link, and every `gen4_fabric` node. A link of the
+Not in the table: two cards without a link, and the six-card and eight-card `gen4_fabric` nodes. A link of the
 run can land on any of them, so the proof is no longer left to a table.
 
 **Every job now proves the exchange on its own cards before it uses one piece.** Where the config
