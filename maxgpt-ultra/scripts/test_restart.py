@@ -643,6 +643,23 @@ def main() -> None:
     print("  snapshots 2 to 14 all in the archive while the run keeps its newest three; written before the option was on: archived"
           " before pruned; a blocked archive does not stop the run; no links: whole copies only ✓")
 
+    print("\n[17] the side-run configs in configs/ start their decay exactly on a milestone of the main run")
+    from scripts.branch_run import schedule_of as sched17
+    real17 = lambda name: load_yaml(os.path.join(root, "configs", name))
+    for name17, base17, at17 in (("ultra_h100_demo20.yaml", "ultra_h100.yaml", 3), ("ultra_h100_demo25.yaml", "ultra_h100.yaml", 4),
+                                 ("ultra_pvc_demo20.yaml", "ultra_pvc.yaml", 3), ("ultra_pvc_demo50.yaml", "ultra_pvc.yaml", 9)):
+        c17, b17 = real17(name17), real17(base17)
+        s17 = sched17(c17["train"], int(c17["model"]["seq_len"]))
+        m17 = sched17(b17["train"], int(b17["model"]["seq_len"]))
+        every17 = int(float(b17["train"]["milestone_tokens"]) // m17["tokens_per_step"])
+        assert every17 == 4768 and s17["tokens_per_step"] == m17["tokens_per_step"] == 1_048_576, (name17, every17, s17)
+        assert s17["decay_start_step"] == at17 * every17, \
+            f"{name17}: the decay starts at step {s17['decay_start_step']:,}, the main run's milestone is {at17 * every17:,}"
+        assert c17["model"] == b17["model"], f"{name17}: a side run trains the main run's model"
+        assert c17["train"]["micro_batch"] == b17["train"]["micro_batch"], f"{name17}: the micro-batch must be what its cards hold"
+        assert s17["decay_shape"] == "linear" and c17["train"].get("weights_archive") is False and float(c17["train"]["milestone_tokens"]) == 0
+    print("  15B, 20B and 45B: each config's decay begins on the checkpoint it is meant for, with the main run's model and tokens per step ✓")
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)

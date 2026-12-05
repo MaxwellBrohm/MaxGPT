@@ -1,0 +1,17 @@
+# The 50B comparison model on Intel cards: a copy of the main run's 45B-token checkpoint
+# (checkpoints/milestone_00042912.pt), given its own decay to zero over the next 5B tokens.
+# Result: a true 50B-token model (45B at the constant rate + 5B of decay), trained beside the main run.
+#   47,683 steps in all; decay from step 42,912 (int(47,683 x (1 - 0.10005))); 4,771 decay steps.
+# The fraction is 0.10005 and not 0.1 because the decay has to start on the milestone's own step:
+# 0.1 gives step 42,914, and scripts/branch_run.py refuses a config that does not start exactly there.
+extends: ultra_pvc.yaml
+name: maxgpt-ultra-demo50
+train:
+  total_tokens: 5.0e10
+  decay_frac: 0.10005
+  decay_shape: linear
+  milestone_tokens: 0         # a side run needs no far rollback points
+  keep_decay_start: false     # it starts AT its decay start; the source checkpoint is that file already
+  decay_weights_every: 1000   # weights-only snapshots through the decay, for averaging and for a fallback
+  weights_keep_at_steps: []   # the main run sets snapshots aside at 20B and 50B; a side run has nothing to set aside
+  weights_archive: false      # nor a series worth archiving: the decay keeps its own snapshots

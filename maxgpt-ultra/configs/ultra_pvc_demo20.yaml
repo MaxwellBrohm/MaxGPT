@@ -1,0 +1,18 @@
+# The 20B comparison model on Intel cards: a copy of the main run's 15B-token checkpoint
+# (checkpoints/milestone_00014304.pt), given its own decay to zero over the next 5B tokens.
+# Result: a true 20B-token model (15B at the constant rate + 5B of decay). It trains beside the main
+# run, which is never written to. The same recipe as ultra_h100_demo20.yaml, for the 48 GB cards.
+#   19,073 steps in all; decay from step 14,304 (int(19,073 x 0.75)); 4,769 decay steps.
+# Make the side run with scripts/branch_run.py, which refuses unless the decay starts exactly at the
+# checkpoint's step.
+extends: ultra_pvc.yaml
+name: maxgpt-ultra-demo20
+train:
+  total_tokens: 2.0e10
+  decay_frac: 0.25
+  decay_shape: linear
+  milestone_tokens: 0         # a side run needs no far rollback points
+  keep_decay_start: false     # it starts AT its decay start; the source checkpoint is that file already
+  decay_weights_every: 1000   # weights-only snapshots through the decay, for averaging and for a fallback
+  weights_keep_at_steps: []   # the main run sets snapshots aside at 20B and 50B; a side run has nothing to set aside
+  weights_archive: false      # nor a series worth archiving: the decay keeps its own snapshots
