@@ -58,6 +58,17 @@ Keep this file current: add a dated line whenever something new is measured or b
   something.
 - A job gets `TMPDIR=/tmp/job.<id>`, private to it and gone when it ends. Anything cached there
   is rebuilt by the next job.
+- **The limit that is reached first on `$SCRATCH` is the number of files, not the bytes.**
+  `showquota` prints both. After five days this project had 31.8 GB of its terabyte and 248,299
+  of its 250,000 files: three Python environments at about 33,000 files each (and a directory
+  counts like a file), an H100 compile cache of 29,000 and an Intel compile cache of 93,000. On
+  the Intel cards every compiled kernel leaves about nine small files (Triton's `json`, `ttir`,
+  `ttgir`, `llir`, `spv`, `zebin`, `source`), and an autotuned compile writes thousands of them.
+  At the limit a write fails with `OSError: [Errno 122] Disk quota exceeded`, the compile step
+  gives up, and the job runs uncompiled or stops. The project space allows 500,000 files and is
+  the place for caches that grow: a cache can be copied there and a link left at the old path
+  (`cp -a`, compare counts, rename the original aside, `ln -s`, remove the original). Keep the
+  caches of test and side jobs apart from the cache the long run starts from.
 
 ## 3. Software
 
@@ -357,6 +368,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | A faster setting for the exchange between cards went into the run's config on the strength of three sampled values per card and "the same loss at step 6". At step 6 the learning rate is a few millionths: that loss would have come out the same with half the gradient missing. A test on two nodes then got a wrong value from an exchange of the same size. | none (switched off before any job used it; proven value for value the same afternoon) | Before trusting a check, ask what it would have shown had the thing been broken. Then break the thing on purpose and look. |
 | The node with the lost card was added to the waiting jobs with `scontrol update ... ExcNodeList`. Two of them started that afternoon, saw the run in better hands and queued themselves again from their own environment, which did not have it. | none (seen 45 minutes later, before a job landed there) | A setting that must outlive a job goes in the file every job reads at its start (`slurm/env.sh`). What is written into one job dies with that job. After changing a waiting job, look at the next job it queues. |
 | Every test on four Intel cards had landed on the same node, and the notes said "the four-card nodes exchange directly". The cluster has four-card nodes with linked cards and four-card nodes without, named in each node's Slurm features, which nobody had read. A two-node test asked for "two four-card nodes", got one of each, and its process group died while forming. A faster exchange setting had by then been proven on three nodes and switched on for every kind. | one two-node test; the next one had to wait for two matching nodes to be free | Read what the scheduler knows about a node (`sinfo -o "%N %G %f"`) before calling two nodes the same, and write the node's name beside every measurement. What must be right on every node is checked by every job on its own node. |
+| The scratch folder reached its limit on the number of files (not bytes: 3% of the space was used). The Intel compile cache had grown to 93,000 files over two days of tests, and nobody had looked at the second column of `showquota`. The first job that needed new kernels, a chat fine-tuning rehearsal whose settings asked for the autotuned compile, failed at its first step on both of its attempts, and the long run's next job would have started from a cache that could not take one more file. | two rehearsal jobs (about 180 SU); found 25 hours before the long run's next start | Look at file counts as well as bytes (`showquota`). Caches that grow go where the file limit is high, and tests get a cache of their own. A fine-tuning run compiles the way its pretraining config says (`compile_modes`), so the autotuned mode is not tried on hardware it was never meant for. |
 
 ## 9. What can be copied from this repository
 

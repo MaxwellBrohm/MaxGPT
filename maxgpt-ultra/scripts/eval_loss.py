@@ -44,7 +44,8 @@ def main() -> None:
     ap.add_argument("checkpoints", nargs="+")
     args = ap.parse_args()
     import torch
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    from train.dist import pick_device
+    device = pick_device(args.device)
     rows = score(args.config, args.data, args.checkpoints, device, args.batches, args.batch_size)
     for loss, p in rows:
         print(f"{loss:.4f}  {p}")

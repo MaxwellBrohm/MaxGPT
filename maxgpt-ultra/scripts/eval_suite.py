@@ -68,7 +68,8 @@ def main() -> None:
     import torch
     from model import ModelConfig, MaxGPTUltra
     from tokenizer.tokenizer import UltraTokenizer
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    from train.dist import pick_device
+    device = pick_device(args.device)
     suite = load_suite(args.suite_dir, tasks=tasks, n=args.limit)
     if not suite:
         ap.error(f"no task files in {args.suite_dir}; run with --fetch first")

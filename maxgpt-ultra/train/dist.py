@@ -21,6 +21,20 @@ import torch
 import torch.distributed as dist
 
 
+def pick_device(asked: str | None = None) -> str:
+    """The device a script works on when none is named: an NVIDIA card, else an Intel one, else the CPU.
+    Every entry script asks here. One that looked for NVIDIA cards only would, on a node of Intel cards,
+    run on the CPU without a word."""
+    if asked:
+        return asked
+    if torch.cuda.is_available():
+        return "cuda"
+    xpu = getattr(torch, "xpu", None)
+    if xpu is not None and xpu.is_available():
+        return "xpu"
+    return "cpu"
+
+
 def init_distributed(device: str | None = None) -> dict:
     """Join the torchrun process group if we were launched by torchrun; else single-process.
     `device` is what the model will run on ("cuda" -> NCCL and pin this process to its card,

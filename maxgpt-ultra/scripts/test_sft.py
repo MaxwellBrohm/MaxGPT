@@ -157,7 +157,80 @@ def main() -> None:
             raise AssertionError(f"accepted an impossible schedule: {bad}")
         except ValueError:
             pass
-    print("  3% warmup and a 10% cosine decay by default; 0 / 50% / linear when asked; impossible fractions refused ✓")
+    assert "compile_modes" not in c9, "where the pretraining config names no compile modes, the trainer's own stay"
+    c9c = sft_train_config(ns(), 4, 8, 1_000_000, "normuon", {"compile_modes": ["default"], "micro_batch": 4})
+    assert c9c["compile_modes"] == ["default"] and c9c["compile"] is True, "the Intel-card config's compile modes must reach the fine-tuning"
+    from scripts.sft import sft_batch
+    assert sft_batch(None, None, {}) == (8, 4) and sft_batch(None, None, {"micro_batch": 8}) == (8, 4), "the old default: 8 windows x 4"
+    assert sft_batch(None, None, {"micro_batch": 4}) == (4, 8), "a card that holds 4 windows gets 4 x 8: the same 32 a step"
+    assert sft_batch(None, None, {"micro_batch": 16}) == (8, 4), "a larger pretraining micro-batch does not enlarge the fine-tuning's"
+    assert sft_batch(2, None, {"micro_batch": 4}) == (2, 16) and sft_batch(None, 2, {"micro_batch": 4}) == (4, 2)
+    assert sft_batch(8, 4, {"micro_batch": 4}) == (8, 4), "what is named on the command line is taken as named"
+    print("  3% warmup and a 10% cosine decay by default; 0 / 50% / linear when asked; impossible fractions refused;"
+          " compile modes and the micro-batch follow the pretraining config ✓")
+
+    print("\n[10] with no device named, a script takes an NVIDIA card, else an Intel one, else the CPU")
+    import os as _os
+    import train.dist as D10
+
+    class _Cards:
+        def __init__(self, there):
+            self.there = there
+
+        def is_available(self):
+            return self.there
+
+    real_cuda, had_xpu, real_xpu = torch.cuda.is_available, hasattr(torch, "xpu"), getattr(torch, "xpu", None)
+    try:
+        torch.cuda.is_available = lambda: True
+        torch.xpu = _Cards(True)
+        assert D10.pick_device() == "cuda" and D10.pick_device(None) == "cuda", "an NVIDIA card comes first"
+        assert D10.pick_device("xpu:1") == "xpu:1" and D10.pick_device("cpu") == "cpu", "a device that was named is taken as named"
+        torch.cuda.is_available = lambda: False
+        assert D10.pick_device() == "xpu", "no NVIDIA card and an Intel one: the Intel card, not the CPU"
+        torch.xpu = _Cards(False)
+        assert D10.pick_device() == "cpu"
+        del torch.xpu                                     # a PyTorch build that knows no Intel cards at all
+        assert D10.pick_device() == "cpu"
+    finally:
+        torch.cuda.is_available = real_cuda
+        if had_xpu:
+            torch.xpu = real_xpu
+        elif hasattr(torch, "xpu"):
+            del torch.xpu
+    root10 = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    for name10 in ("sft", "dpo", "eval_suite", "eval_loss", "eval_compare"):
+        src10 = open(_os.path.join(root10, "scripts", name10 + ".py"), encoding="utf-8").read()
+        assert "pick_device(args.device)" in src10, f"scripts/{name10}.py must choose its device through train.dist.pick_device"
+        assert 'torch.cuda.is_available() else "cpu"' not in src10, f"scripts/{name10}.py looks for NVIDIA cards only"
+    print("  NVIDIA, then Intel, then the CPU; a named device wins; the chat-tuning and scoring scripts all ask the same place ✓")
+
+    print("\n[11] the script itself, end to end on the CPU: its batch and device come from where they should")
+    import json as _json
+    import subprocess as _sp
+    import tempfile as _tf
+    d11 = _tf.mkdtemp(prefix="mgu_sft_")
+    with open(_os.path.join(d11, "chat.jsonl"), "w", encoding="utf-8") as f:
+        for ex in EXAMPLES:
+            f.write(_json.dumps(ex) + "\n")
+    with open(_os.path.join(d11, "tiny.yaml"), "w", encoding="utf-8") as f:   # JSON is valid YAML
+        _json.dump({"model": {"vocab_size": tok.vocab_size, "d_model": 96, "n_layers": 2, "n_heads": 4, "n_kv_heads": 2,
+                              "mlp_hidden": 192, "seq_len": 64},
+                    "train": {"micro_batch": 2, "compile_modes": ["default"], "optimizer": "adamw"}}, f)
+
+    def run11(*extra):
+        r = _sp.run([sys.executable, _os.path.join(root10, "scripts", "sft.py"), "--config", _os.path.join(d11, "tiny.yaml"),
+                     "--tokenizer", TOK, "--data", _os.path.join(d11, "chat.jsonl"), "--epochs", "4", "--max-steps", "2", *extra],
+                    cwd=root10, capture_output=True, text=True, timeout=600)
+        assert r.returncode == 0, (r.stdout + r.stderr)[-1500:]
+        return r.stdout + r.stderr
+
+    o11 = run11("--out", _os.path.join(d11, "a"))
+    assert "micro_batch=2/gpu grad_accum=16 total" in o11, f"a config whose cards hold 2 windows must give 2 x 16:\n{o11[-900:]}"
+    assert "[sft] device=cpu " in o11 and "done at step 2" in o11, o11[-900:]
+    o11b = run11("--out", _os.path.join(d11, "b"), "--micro-batch", "4", "--grad-accum", "2")
+    assert "micro_batch=4/gpu grad_accum=2 total" in o11b, f"what the command line names wins:\n{o11b[-900:]}"
+    print("  two steps through scripts/sft.py: 2 windows x 16 from the config, 4 x 2 when named, on the CPU here ✓")
 
     print("\n[3] model learns the assistant replies")
     ds = SFTDataset(EXAMPLES, tok, seq_len=24)

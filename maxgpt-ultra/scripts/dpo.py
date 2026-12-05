@@ -52,7 +52,7 @@ def main() -> None:
     ap.add_argument("--stop-file", default=None)
     args = ap.parse_args()
 
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = D.pick_device(args.device)
     dinfo = D.init_distributed(device)    # multi-GPU when launched by torchrun; else a no-op
     world = dinfo["world"]
     mcfg = ModelConfig.from_yaml(args.config)

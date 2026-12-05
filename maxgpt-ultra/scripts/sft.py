@@ -33,14 +33,29 @@ def sft_train_config(args, micro_batch: int, grad_accum: int, total_tokens: int,
     its three knobs come from the command line because the right ones depend on the base model."""
     if not 0.0 <= args.warmup_frac < 1.0 or not 0.0 < args.decay_frac <= 1.0 or args.warmup_frac + args.decay_frac > 1.0:
         raise ValueError(f"warmup {args.warmup_frac} and decay {args.decay_frac} must be fractions that fit in one run")
-    return {"micro_batch": micro_batch, "grad_accum": grad_accum,
-            "total_tokens": total_tokens, "warmup_tokens": int(args.warmup_frac * total_tokens),
-            "lr": args.lr, "decay_frac": args.decay_frac, "decay_shape": args.decay_shape, "z_loss": 0.0, "grad_clip": 1.0,
-            "autosave_minutes": 15, "log_every": 10, "keep_last_k": 2,
-            "grad_checkpointing": False, "optimizer_8bit": False, "milestone_tokens": 0, "keep_decay_start": False,
-            "optimizer": optimizer, "cautious_wd": pretrain_cfg.get("cautious_wd", False),
-            "muon_momentum": pretrain_cfg.get("muon_momentum", 0.95),
-            "compile": True, "eval_every": 200, "loss_chunk": 2048}
+    cfg = {"micro_batch": micro_batch, "grad_accum": grad_accum,
+           "total_tokens": total_tokens, "warmup_tokens": int(args.warmup_frac * total_tokens),
+           "lr": args.lr, "decay_frac": args.decay_frac, "decay_shape": args.decay_shape, "z_loss": 0.0, "grad_clip": 1.0,
+           "autosave_minutes": 15, "log_every": 10, "keep_last_k": 2,
+           "grad_checkpointing": False, "optimizer_8bit": False, "milestone_tokens": 0, "keep_decay_start": False,
+           "optimizer": optimizer, "cautious_wd": pretrain_cfg.get("cautious_wd", False),
+           "muon_momentum": pretrain_cfg.get("muon_momentum", 0.95),
+           "compile": True, "eval_every": 200, "loss_chunk": 2048}
+    if pretrain_cfg.get("compile_modes"):
+        # Compile the way the pretraining did. Where its config names the modes (the Intel-card config
+        # names `default` alone), the autotuned mode is not for that hardware: there it wrote thousands
+        # of kernel files and ran into the file quota before the first step (4 Dec 2026).
+        cfg["compile_modes"] = list(pretrain_cfg["compile_modes"])
+    return cfg
+
+
+def sft_batch(micro_batch, grad_accum, pretrain_cfg: dict) -> tuple[int, int]:
+    """(windows per micro-step, micro-steps per optimizer step). Left unset, a step is 32 windows, in
+    micro-steps of 8, or of the pretraining config's `micro_batch` where that is smaller: what the
+    card holds (a 48 GB card holds 4 windows of 2,048 tokens, an 80 GB card 8)."""
+    mb = int(micro_batch) if micro_batch else min(8, int(pretrain_cfg.get("micro_batch", 8)))
+    ga = int(grad_accum) if grad_accum else max(1, 32 // mb)
+    return mb, ga
 
 
 def main() -> None:
@@ -53,8 +68,9 @@ def main() -> None:
     ap.add_argument("--device", default=None)
     ap.add_argument("--epochs", type=float, default=3.0)
     ap.add_argument("--lr", type=float, default=2e-5)
-    ap.add_argument("--micro-batch", type=int, default=8)
-    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--micro-batch", type=int, default=None,
+                    help="windows per micro-step (default 8, or the config's micro_batch where that is smaller)")
+    ap.add_argument("--grad-accum", type=int, default=None, help="micro-steps per optimizer step (default: 32 windows a step)")
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--stop-file", default=None)
     ap.add_argument("--optimizer", default="config", help="config (the pretraining config's optimizer: matched, as the research report advises) | adamw | normuon")
@@ -68,7 +84,7 @@ def main() -> None:
     ap.add_argument("--decay-shape", default="cosine", help="cosine | linear | 1-sqrt")
     args = ap.parse_args()
 
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = D.pick_device(args.device)
     dinfo = D.init_distributed(device)    # multi-GPU when launched by torchrun; else a no-op
     world = dinfo["world"]
     mcfg = ModelConfig.from_yaml(args.config)
@@ -89,14 +105,15 @@ def main() -> None:
     # --micro-batch x --grad-accum is the number of windows per optimizer step (what sets the
     # dynamics). Split it over the GPUs: each rank does grad_accum/world micro-steps of
     # micro_batch/... windows so the total per step stays the same on 1 or 8 cards.
-    windows = args.micro_batch * args.grad_accum
-    ga_per_rank = max(1, args.grad_accum // world)
+    _tr = load_yaml(args.config).get("train", {}) or {}
+    micro_batch, grad_accum = sft_batch(args.micro_batch, args.grad_accum, _tr)
+    windows = micro_batch * grad_accum
+    ga_per_rank = max(1, grad_accum // world)
     mb_per_rank = max(1, windows // (world * ga_per_rank))
     if D.is_main() and mb_per_rank * ga_per_rank * world != windows:
         print(f"[sft] note: {windows} windows/step does not split evenly over {world} GPUs; "
               f"using {mb_per_rank * ga_per_rank * world}", flush=True)
     total_tokens = int(args.epochs * ds.n)
-    _tr = load_yaml(args.config).get("train", {}) or {}
     _opt = (_tr.get("optimizer", "adamw") if args.optimizer == "config" else args.optimizer).lower()
     tcfg = sft_train_config(args, mb_per_rank, ga_per_rank * world, total_tokens, _opt, _tr)
 
