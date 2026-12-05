@@ -502,10 +502,12 @@ out of memory), through the real trainer, tokens per second:
   of the exchange took 8.8 seconds there (the exchange 4.4).
 - Chat fine-tuning (`scripts/sft.py`; a step is 32 windows, 65,536 tokens; with the mask that
   keeps packed conversations apart a 48 GB card holds 2 windows a micro-step, 4 ran out of
-  memory): 7,400 tokens per second on one card and 20,400 on four linked cards (ac085, 5 Dec).
-  Two epochs of the chat data are 8,903 steps: about 22 hours on one card, about 8 on four
-  linked ones. A step this small pays for the exchange sixteen times as often per token as
-  pretraining does, so this is work for linked cards or for one card.
+  memory): 7,400 to 7,600 tokens per second on one card, 20,400 on four linked cards (ac085)
+  and 8,300 to 8,600 on four cards without a link (ac039), all on 5 Dec. Two epochs of the chat
+  data are 8,903 steps: about 22 hours on one card, about 8 on four linked ones, and 19 on four
+  without a link, which is three cards wasted. A step this small pays for the exchange sixteen
+  times as often per token as pretraining does, so this is work for linked cards or for one
+  card.
 - Where a step goes on eight cards (16.4 seconds; one time line per process and step, 4 Dec): 16
   micro-steps of 0.69 seconds, 4.6 seconds for the exchange of the gradient, 0.7 for the
   optimizer and 0.02 for clipping. The exchange is the part that does not shrink with more
