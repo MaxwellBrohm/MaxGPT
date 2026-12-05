@@ -46,6 +46,14 @@ start before it sends the gradient as one piece: a test buffer of the gradient's
 value compared on every card. If a value is wrong it trains with 25 MB pieces, as the run did
 until now, and leaves a file `EXCHANGE_WRONG` in the run folder; a group that spans nodes is
 refused the setting (`settle_bucket_setting` in `train/dist.py`).
+**4 Dec, 21:00 CST.** That check ran on real cards for the first time (four cards without a
+link, the repository as committed): the exchange of one piece was right in every value, the
+check took 10.0 seconds, and the job trained at about 37,700 tokens per second with one piece
+and 35,800 with 25 MB pieces, against 45,200 on four linked cards. The run's repository on the
+cluster was brought to that commit at 20:55 CST, so the link that starts on 6 Dec at 01:01 CST
+is the first to use one piece in the real run and the first to run the check on eight cards.
+The three nodes with a card that cannot be used (ac024, ac068, ac089) were checked again and
+reported to the site's help desk.
 Before that: access works, the sources are downloaded (476 GB), the tokenizer, the proxy shards
 and the chat data are built, and the first 35.3B tokens of the long run's shards exist (353
 shards; the build was stopped there on purpose, see 5.1). Four of the eleven proxy runs finished

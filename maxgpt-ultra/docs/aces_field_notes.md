@@ -431,8 +431,9 @@ each node's features: `sinfo -p pvc -N -o "%N %G %f" | sort -u`.
 - Ask for a kind with `--constraint=xelink4` (or `xelink2`, `no_xelink`). There are three usable
   nodes of four linked cards on the whole cluster.
 - Every speed in the table below was measured on one kind and holds for that kind: four cards on
-  ac081 (linked), two on ac087 (linked), eight on ac028 and ac032 (not linked). Four
-  cards without a link, and every `gen4_fabric` node, have not been through the trainer. For two
+  ac081 (linked), two on ac087 (linked), eight on ac028 and ac032 (not linked). Four cards
+  without a link went through the trainer on the evening of 4 Dec (ac039: the line under the
+  speed table); no `gen4_fabric` node has yet. For two
   days these notes said "the four-card nodes exchange directly", from tests that had all landed
   on ac081. The next test landed on ac039 and failed ("Two nodes", below).
 - A process group cannot mix the kinds. oneCCL collects the link ports of every card when the
@@ -468,6 +469,12 @@ out of memory), through the real trainer, tokens per second:
   take turns.
 - Forward and backward alone (no optimizer, no data) is 13,300 on one card, so the trainer's own
   work costs 3%.
+- The four-card row is four LINKED cards (ac081). Four cards without a link (ac039, 8 cores, six
+  steps per setting, 4 Dec 20:32 CST) gave 37,300 to 42,100 with the gradient in one piece
+  (37,300 to 37,900 in the last three steps) and 33,700 to 39,400 with 25 MB pieces (35,400 to
+  36,600 in the last three): 73% and 69% of four times one card, where the linked four give 88%.
+  The exchange is the difference: 3.5 to 6.6 seconds a step there, under a tenth of a second
+  with the link.
 - Where a step goes on eight cards (16.4 seconds; one time line per process and step, 4 Dec): 16
   micro-steps of 0.69 seconds, 4.6 seconds for the exchange of the gradient, 0.7 for the
   optimizer and 0.02 for clipping. The exchange is the part that does not shrink with more
@@ -580,16 +587,25 @@ for the card, and two seconds later.
 | eight cards, no link (ac032) | every value right on all 8 processes, 3 passes; the call returns after 4.7 to 4.9 s | every value right, 3 passes; 4.6 to 5.3 s | every value right, 2 passes each |
 | four linked cards (ac081) | every value right on all 4, 3 passes; the call returns at once (0.00 s) | every value right, 3 passes | every value right, 2 passes each |
 | two linked cards (ac097) | every value right on both, 3 passes; the call returns at once | every value right, 3 passes | every value right, 2 passes each |
+| four cards, no link (ac039, 4 Dec 20:32 CST) | every value right on all 4, 2 passes; the call returns after 3.8 to 3.9 s | every value right, 2 passes; 3.5 and 6.6 s | not run |
 
-Not in the table: four or two cards without a link, and every `gen4_fabric` node. A link of the
+Not in the table: two cards without a link, and every `gen4_fabric` node. A link of the
 run can land on any of them, so the proof is no longer left to a table.
 
 **Every job now proves the exchange on its own cards before it uses one piece.** Where the config
 says `ddp_bucket_mb: whole`, the trainer sends a test buffer as large as the gradient through
 one all-reduce when it starts, compares every value on every process (the same arithmetic as
 `scripts/exchange_check.py`, three readings) and lets the processes vote
-(`settle_bucket_setting` in `train/dist.py`). By the standalone check's timings that is ten to
-fifteen seconds on eight cards; inside the trainer it has not been timed on the cluster yet.
+(`settle_bucket_setting` in `train/dist.py`). Timed inside the trainer on four cards without a
+link (ac039, 4 Dec 20:32 CST, the repository as committed, the model at full size): 10.0
+seconds, 5.3 of them the exchange. The job then trained six steps with one piece and six with
+25 MB pieces, and left no `EXCHANGE_WRONG`. The run's own repository on the cluster has the
+check since 4 Dec 20:55 CST. Not yet run on eight real cards: with eight processes it has only
+run on a laptop (a clean exchange, one handed in damaged, one damaged on a single process, and
+one damaged in both sizes each reach the same verdict on all eight), so the first link on eight
+cards after that date is its first real run there. If it fails to start, the link counts a
+strike, queues another and wakes the links of other sizes (`carry_on` in
+`slurm/pretrain_chain.sbatch`).
 - Right everywhere: one line, `[train] exchange check: one piece of 1,093,434,943 values (4,171
   MB) came back right in every value on all 8 processes`, and the gradient travels as one piece.
 - Wrong on any process: the same test in PyTorch's 25 MB pieces. If those are right, the setting
@@ -634,8 +650,10 @@ fifteen seconds on eight cards; inside the trainer it has not been timed on the 
 | 8 cards | 289 | 1,290 at the real run's 62,200 tokens per second (1,200 to 1,230 in the short tests) |
 | 1 H100 (64 GB) | 141 | 930 |
 
-Up to four cards the price per token is the H100's, without the wait (measured on nodes whose
-cards are linked; two or four cards without a link have not been measured). Eight cards cost
+Up to four cards the price per token is the H100's, without the wait, on nodes whose cards are
+linked. Four cards without a link cost about 1,080 SU per billion with one piece and 1,140 with
+25 MB pieces (147 SU an hour at 37,700 and 35,800 tokens per second, ac039); two cards without
+a link have not been measured. Eight cards cost
 about 40% more per token, because each of the eight gives 64% of what it gives alone on nodes
 that have no link: the eight-card job buys speed, not economy. (These notes first said 780 SU per billion for eight cards. That figure
 took eight cards for eight times one card and was written before the eight-card speed was
@@ -708,8 +726,13 @@ site's staff, so tell them, and keep the run's links off the node until they hav
 The stray control job above found a second one the same afternoon, on ac068: a job given six of
 its eight cards could reach five, and with `ZE_AFFINITY_MASK=0` no device was listed (the kernel
 showed all eight). That card had been usable the night before (a two-card job with cards 0 and 1
-saw both), and no job of ours had used the node's cards in between. Of the four eight-card
-nodes, two were left with eight usable cards. A check of the cards at the start of every job is
+saw both), and no job of ours had used the node's cards in between (one stand-by link was given
+a card there for two seconds and exited before it started anything). Of the four eight-card
+nodes, two were left with eight usable cards. All three nodes were checked again the same
+evening (20:55 to 21:00 CST, one short job each): ac024 showed seven of its eight cards, ac068
+five of the six it gave, and the first card of ac089 did not answer within a minute. None had
+been rebooted since (`scontrol show node <name>` prints `BootTime`), and Slurm still listed
+each with its full count. They were reported to the site's help desk by email at 21:00 CST. A check of the cards at the start of every job is
 what turns such a node from a mystery into one line in a log.
 
 **A faulty node is the one the scheduler offers first.** Jobs die on it at once or stay away, so
