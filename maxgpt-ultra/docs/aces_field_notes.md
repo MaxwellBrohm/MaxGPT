@@ -519,6 +519,14 @@ out of memory), through the real trainer, tokens per second:
   gets there: it is a two-minute job.
 - A checkpoint of this model is 9.15 GB and is written and read back on one, two, four and eight
   cards; a run started on four cards and a run started on eight log the same loss to five digits.
+- A cold compile (an empty cache, mode `default`) costs about 170 seconds at the first step on
+  four cards: 199 seconds for that step against 28 for the next (5 Dec).
+- A side run from a checkpoint of the long run works on these cards (rehearsed 5 Dec from the 5B
+  milestone on four cards without a link): `scripts/branch_run.py` took 33 seconds to check the
+  schedule, record the source's hash, mark it read-only and copy it; the side run resumed at the
+  milestone's step, its learning rate fell from the next step on, the decay-phase data came in
+  as configured, and its loss at the second step equalled the long run's own at that step to
+  four digits (2.5355 and 2.5356). `--verify-only` then found the source unchanged.
 
 **The gradient exchange, by itself, on nodes without a link between the cards** (an all-reduce
 of 1,093.4M float32 values, 4.2 GB, on buffers that stay allocated; `scripts/exchange_bench.py`,

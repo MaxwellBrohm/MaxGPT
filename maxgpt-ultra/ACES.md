@@ -234,6 +234,20 @@ rest would change the stream partway through and cost a rebuild.
 The one change of blend that is meant: from 80B tokens on, 40% of each step comes from the
 decay-phase mix (`train.anneal`).
 
+**Now and then one step is a single enormous document (found 5 Dec).** The stream is read in
+order and a step is 1,048,576 tokens, so a document of a million tokens fills a whole step. The
+step that ends as 4,774 is a number written out as `000,000,000,...` (15,000 different tokens in
+the million, where an ordinary step has 37,000, and zlib leaves 8% of it where it leaves 63%):
+a side run that trained on it logged a loss of 0.34 between steps at 2.5. The step that ends as
+4,840 is a source file of `surnames.Add ("...")` lines: the main run logged 0.86 there, with a
+gradient norm of 0.67 against the usual 0.12. Of the 451 steps logged between 500 and 5,000
+(every tenth), that was the only one under 2.0, so about one step in a few hundred is of this
+kind. Nothing is done about it in this run: the shards are built, one step among 95,367 moves
+little, and the gradient is clipped at 1.0. A dip like that in the loss curve is the data and
+not the model, and `data.loader.PackedShardDataset._read(step * 1048576, n)` with the tokenizer
+shows what the step read. A build for a later run should cap the length of a document or drop
+the ones that compress to almost nothing.
+
 ## 3. Access (Max; no credits)
 
 1. Sign in at https://portal-aces.hprc.tamu.edu with the ACCESS account. Utilities, then **sshca**.
