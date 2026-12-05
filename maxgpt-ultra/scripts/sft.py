@@ -51,9 +51,18 @@ def sft_train_config(args, micro_batch: int, grad_accum: int, total_tokens: int,
 
 def sft_batch(micro_batch, grad_accum, pretrain_cfg: dict) -> tuple[int, int]:
     """(windows per micro-step, micro-steps per optimizer step). Left unset, a step is 32 windows, in
-    micro-steps of 8, or of the pretraining config's `micro_batch` where that is smaller: what the
-    card holds (a 48 GB card holds 4 windows of 2,048 tokens, an 80 GB card 8)."""
-    mb = int(micro_batch) if micro_batch else min(8, int(pretrain_cfg.get("micro_batch", 8)))
+    micro-steps of the config's `sft_micro_batch` where it names one, else of 8, or of its
+    `micro_batch` where that is smaller. A config names `sft_micro_batch` when fine-tuning needs more
+    memory per window than pretraining did. On the 48 GB Intel cards 4 windows pretrain and 4 windows
+    ran out of memory here; the likely reason (arithmetic, not a profile) is the mask that keeps
+    packed conversations apart, with which every layer's whole attention matrix is held for the
+    backward pass, about 22 GB at 4 windows."""
+    if micro_batch:
+        mb = int(micro_batch)
+    elif pretrain_cfg.get("sft_micro_batch"):
+        mb = int(pretrain_cfg["sft_micro_batch"])
+    else:
+        mb = min(8, int(pretrain_cfg.get("micro_batch", 8)))
     ga = int(grad_accum) if grad_accum else max(1, 32 // mb)
     return mb, ga
 

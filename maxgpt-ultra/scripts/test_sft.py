@@ -166,6 +166,13 @@ def main() -> None:
     assert sft_batch(None, None, {"micro_batch": 16}) == (8, 4), "a larger pretraining micro-batch does not enlarge the fine-tuning's"
     assert sft_batch(2, None, {"micro_batch": 4}) == (2, 16) and sft_batch(None, 2, {"micro_batch": 4}) == (4, 2)
     assert sft_batch(8, 4, {"micro_batch": 4}) == (8, 4), "what is named on the command line is taken as named"
+    assert sft_batch(None, None, {"micro_batch": 4, "sft_micro_batch": 2}) == (2, 16), "a config can say what fine-tuning fits"
+    assert sft_batch(4, None, {"micro_batch": 4, "sft_micro_batch": 2}) == (4, 8), "and the command line still wins over it"
+    from cfg import load_yaml as _load9
+    _real9 = lambda name: _load9(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs", name))["train"]
+    assert sft_batch(None, None, _real9("ultra_pvc.yaml")) == (2, 16), "the Intel-card config: 2 windows x 16 (4 ran out of memory at 48 GB)"
+    assert sft_batch(None, None, _real9("ultra_h100.yaml")) == (8, 4), "the H100 config: 8 windows x 4, as before"
+    assert _real9("ultra_pvc.yaml").get("compile_modes") == ["default"]
     print("  3% warmup and a 10% cosine decay by default; 0 / 50% / linear when asked; impossible fractions refused;"
           " compile modes and the micro-batch follow the pretraining config ✓")
 

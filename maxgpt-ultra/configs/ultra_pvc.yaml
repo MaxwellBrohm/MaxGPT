@@ -6,6 +6,10 @@ extends: ultra_h100.yaml
 train:
   micro_batch: 4              # 8 runs out of memory at 48 GB (measured 3 Dec 2026); 4 peaks at 26 GB compiled
   grad_accum: 128             # TOTAL across the cards: 4 x 128 x 2048 = 1,048,576 tokens per step, as on the H100s
+  sft_micro_batch: 2          # chat fine-tuning (scripts/sft.py): 4 windows ran out of memory at 48 GB (5 Dec 2026). The
+                              # likely reason, from the arithmetic and not from a profiler: its attention mask keeps packed
+                              # conversations apart, and with a mask every layer's 2,048 x 2,048 attention matrix is held
+                              # for the backward pass (about 22 GB at 4 windows). Still 32 windows a step.
   compile_modes: [default]    # 13,300 tokens/s per card against 7,200 uncompiled; the autotuned mode is tried on CUDA only
   ddp_bucket_mb: whole        # the gradient goes to the other cards as one piece of 4,171 MB: 68,100 tokens/s on eight
                               # cards against 63,900 with PyTorch's 25 MB pieces (4 Dec 2026; not timed on two or four
