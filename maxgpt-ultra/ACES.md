@@ -11,6 +11,17 @@ The H100s never gave it a slot: from 1 Dec 16:25 CST on, no H100 job of ours sta
 has the reasons). On 3 Dec the trainer was ported to the cluster's other GPUs, the Intel Data
 Center GPU Max 1100 cards of the `pvc` partition (section 2d), where a job starts within minutes.
 The H100 links stay queued; the run goes to whichever job can train it best (5.4).
+**6 Dec: a link of the run can span two nodes of linked cards, and that is a third faster.**
+Tried through the job chain on a test run (4 + 4 cards on ac081 and ac085): 87,400 tokens per
+second against 65,500 for the eight cards without a link that the run is on, the same loss as
+the run's own first 120 steps to four decimals, and a hand-over, a stop at the time limit, a
+restart, evaluations, the benchmark suite, snapshots and a milestone all passed
+(`docs/aces_field_notes.md`, section 11). The long run itself has not been moved: that takes a
+link queued for it with `bash slurm/aces/queue_run.sh --no-pause --pvc -A <account> 8n2` (5.4).
+The link of 6 Dec 00:52 CST was the first to send the gradient as one piece in the real run:
+its check on eight cards came back right in 12.0 s and it trains at about 65,500.
+A side run or a test on the same account is queued with `MAXGPT_NAME=<name>` and its own
+`MAXGPT_RUN`, so that its links and the long run's never take each other for their own kind.
 **4 Dec, afternoon.** Measured where a step's time goes on eight Intel cards: the exchange of the
 gradient takes 4.6 of 16.4 seconds, because the cards have no link to each other and everything
 goes through host memory (`docs/aces_field_notes.md`, section 11). One DDP bucket for the whole

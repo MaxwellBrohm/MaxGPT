@@ -654,14 +654,56 @@ The trainer itself, eight steps each, one time line per process and step:
   measured. `ddp_bucket_mb: whole` stays refused there, since the whole gradient is 4,171 MB.
 - By the same arithmetic two nodes of four linked cards would take about 12.5 to 13 seconds a
   step (16 micro-steps of 0.65 s, an exchange of 1.5 to 2 s, the optimizer), about 81,000 to
-  84,000 tokens per second against 68,100 for eight cards on a node without links. NOT measured:
-  the job that asks for two such nodes has waited more than a day (there are three, and they
-  are rarely whole).
+  84,000 tokens per second against 68,100 for eight cards on a node without links. Measured on
+  6 Dec: 87,400 (the block after this list).
 - Both runs on two nodes finished their steps and wrote their checkpoints, and then ended with
   exit code 1: the launcher on the second node (`torch.distributed.run`) fails as the first
   one closes the rendezvous. A job script that ran this for real would have to judge by the
-  checkpoint and not by the exit code, or start the workers without that launcher.
+  checkpoint and not by the exit code, or start the workers without that launcher. (6 Dec: the
+  processes themselves crash while shutting down, on every node. The block below has the cause
+  that could be found and the way out.)
 - The cards of both nodes passed their check afterwards.
+
+**Two nodes of four linked cards, through the run's own job chain (6 Dec, 10:15 to 11:37 CST,
+ac081 + ac085).** A link of the run can span nodes now: `slurm/aces/queue_run.sh --pvc 8n2` asks for
+it, `slurm/node_launch.sh` starts each node's processes of the one group, and
+`configs/ultra_pvc_nodes.yaml` sends the gradient in 512 MB pieces. It was tried on a test run in a
+second clone of the repository, under job names of its own, so that the long run and its queued
+links were never touched.
+
+| What | Result |
+|---|---|
+| Speed, 4 + 4 cards | 87,100 to 87,800 tokens per second over ninety steps (12.0 s a step), against 65,500 for eight cards on one node without links: a third more |
+| The exchange, proven at every start | 9 pieces of 512 MB right in every value on all 8 processes, five starts out of five; the exchange took 0.03 to 0.07 s, the comparison 7 to 10 s |
+| Loss against the long run's own first 120 steps | equal to four decimals at every logged step (5.9748 against 5.9746 at step 120), although the test run did steps 1 to 12 on one card and the rest on 4 + 4, with a hand-over and a restart in between |
+| Hand-over from a one-card job | the trial of two steps passed in 96 s, the one-card job was asked, wrote its checkpoint at step 12, and the group over two nodes was training 70 s later |
+| The time limit | signal at 10:58:57, checkpoint written and the job gone by 10:59:29 with exit code 0; the successor it had queued started on the same two nodes 2.5 minutes later and resumed at step 117 |
+| Evaluations, the benchmark suite, snapshots, a milestone | the first process worked alone for up to 230 s while seven waited across the nodes: no timeout and no error in four evaluations, two suites, two weight snapshots with their archive names and one milestone |
+
+- **A group over several nodes must not end by a normal exit.** In the first try (job 2481233) the
+  trainer finished its two trial steps, destroyed its process group, and then every process died
+  with SIGSEGV while it was shutting down. The launcher returned 1 and the chain took the trial
+  for failed, which is what it is for: the working trainer was left alone. A probe job (2481279)
+  narrowed it down. A group that had only exchanged one tensor ended cleanly whichever way it
+  left (with or without `destroy_process_group`, by a normal exit or `os._exit`). The trainer,
+  ending as it always had, died with SIGSEGV on all eight processes again, with no Python trace
+  even under `PYTHONFAULTHANDLER=1`, so the crash is in the libraries' own shutdown after Python
+  is done. The same two steps ended with exit code 0 when every process, after one last barrier,
+  left with `os._exit(0)`. `cleanup()` in `train/dist.py` now leaves that way for an XCCL group
+  that spans nodes, and for no other. Everything that must be on disk is written before it.
+- The exit code of the job is the head node's (`slurm/node_launch.sh`). With the way out above,
+  both nodes returned 0 in every later run.
+- For the chain's arithmetic a card in such a group is worth 26 hundredths of an H100 (4 + 4)
+  or 28 (2 + 2); four nodes of two are not measured and stay at the estimate of 23.
+- Two runs on one account need job names of their own: a link finds the waiting links of its
+  kind by name, and `--wake` wakes by name. `MAXGPT_NAME=<name>` in front of `queue_run.sh`,
+  next to `MAXGPT_RUN`, gives a second run its own (a side run, a test).
+- Only ac081 and ac085 are usable nodes of four linked cards. On ac099 the second card
+  (0000:1c:00.0) lists and never answers (5 Dec, job 2473344: nothing after 120 s, nothing after
+  60 s by itself, while the other three passed in about 3 s; reported 6 Dec), and ac089's first
+  card hangs the same way. A link of 4 + 4 therefore needs both of these two nodes whole at once.
+- Not tried: four nodes of two linked cards, a group over nodes for longer than half an hour,
+  and chat tuning over nodes.
 
 **Is the exchange exact? On one node, yes, value for value** (`scripts/exchange_check.py`, 4 Dec,
 15:11 to 15:21 CST). Every process fills its buffer with whole numbers that depend on the
