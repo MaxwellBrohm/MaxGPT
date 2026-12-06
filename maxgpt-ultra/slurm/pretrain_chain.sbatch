@@ -95,12 +95,34 @@ if [ -n "${SLURM_JOB_ID:-}" ]; then
         case "${SLURM_GPUS_ON_NODE:-}" in ''|*[!0-9]*|0) ;; *) HAVE="$SLURM_GPUS_ON_NODE";; esac
     fi
 fi
+# A job over several nodes (Intel cards linked card to card, slurm/aces/queue_run.sh <GPUs>n<nodes>): the
+# count above is this node's, every node has as many, and the job's GPUs are all of them.
+NODES=1
+if [ -n "${SLURM_JOB_ID:-}" ]; then
+    case "${SLURM_JOB_NUM_NODES:-}" in ''|*[!0-9]*|0|1) ;; *) NODES="$SLURM_JOB_NUM_NODES";; esac
+fi
+[ -n "$HAVE" ] && [ "$NODES" -gt 1 ] && HAVE=$((HAVE * NODES))
 GPUS="${MAXGPT_GPUS:-${HAVE:-4}}"
 if [ -n "$HAVE" ] && [ "$GPUS" != "$HAVE" ]; then
     say "MAXGPT_GPUS is $GPUS but this job was given $HAVE GPU(s): using $HAVE"
     GPUS="$HAVE"
 fi
-LAUNCH="${MAXGPT_LAUNCH:-python -m torch.distributed.run --nnodes=1 --rdzv-backend=c10d --rdzv-endpoint=127.0.0.1:0 --nproc_per_node=$GPUS}"
+SPEC="$GPUS"                                    # what a successor of this job is asked for (slurm/aces/queue_run.sh)
+NODES_NOTE=""
+if [ "$NODES" -gt 1 ]; then
+    # One group over all the nodes: srun starts slurm/node_launch.sh on each, and that starts the
+    # node's processes, which meet at a port of this node. The trial (ready_to_take_over) meets at
+    # the next port, so it never waits for a meeting point the run itself has just closed.
+    SPEC="${GPUS}n$NODES"; NODES_NOTE=" on $NODES nodes (${SLURM_JOB_NODELIST:-?})"
+    NODE_SRUN="srun --nodes=$NODES --ntasks=$NODES --ntasks-per-node=1 --cpus-per-task=${SLURM_CPUS_PER_TASK:-1} --input=none"
+    PORT0=$(( 21000 + ${SLURM_JOB_ID:-$$} % 9000 ))
+    MULTI="$NODE_SRUN --kill-on-bad-exit=1 bash slurm/node_launch.sh $((GPUS / NODES)) $NODES"
+    LAUNCH="${MAXGPT_LAUNCH:-$MULTI $(hostname -s):$PORT0 run-${SLURM_JOB_ID:-$$}}"
+    DRY_LAUNCH="${MAXGPT_LAUNCH:-$MULTI $(hostname -s):$((PORT0 + 1)) trial-${SLURM_JOB_ID:-$$}}"
+else
+    LAUNCH="${MAXGPT_LAUNCH:-python -m torch.distributed.run --nnodes=1 --rdzv-backend=c10d --rdzv-endpoint=127.0.0.1:0 --nproc_per_node=$GPUS}"
+    DRY_LAUNCH="$LAUNCH"
+fi
 
 if [ -f "$RUN/DONE" ]; then
     say "training already finished ($(cat "$RUN/DONE")): nothing to do"
@@ -165,6 +187,7 @@ RENEW_GAIN="${MAXGPT_RENEW_GAIN:-900}"          # a take-over must add at least 
 WAIT_END="${MAXGPT_WAIT_END:-1800}"             # a job with less speed stays and waits when the one in charge ends within this many seconds
 MIN_LOOK="${MAXGPT_MIN_LOOK:-300}"              # a link that leaves is not followed by another look sooner than this
 PREFLIGHT="${MAXGPT_PREFLIGHT:-}"               # a command that must succeed before this job asks a working trainer to stop
+[ "$NODES" -gt 1 ] && [ -n "$PREFLIGHT" ] && PREFLIGHT="$NODE_SRUN $PREFLIGHT"   # on every node of the job
 DRYRUN_STEPS="${MAXGPT_DRYRUN_STEPS:-0}"        # steps of the trial a job with several GPUs runs first (0: no trial)
 DRYRUN_TIMEOUT="${MAXGPT_DRYRUN_TIMEOUT:-2400}" # the trial includes the compile of the first step
 KILL_WAIT="${MAXGPT_KILL_WAIT:-120}"            # seconds between asking a process to end and killing it
@@ -382,7 +405,7 @@ ready_to_take_over() {
     dry="$RUN/.dryrun.$ME_ID"
     rm -rf "$dry"; mkdir -p "$dry"
     say "no $GPUS-GPU job has trained this run yet: trying the trainer for $DRYRUN_STEPS steps in $dry before anyone is asked to stop"
-    $LAUNCH scripts/train.py --config "$CONFIG" --data "$TRAIN" --out "$dry" --max-steps "$DRYRUN_STEPS" &
+    $DRY_LAUNCH scripts/train.py --config "$CONFIG" --data "$TRAIN" --out "$dry" --max-steps "$DRYRUN_STEPS" &
     DRY_PID=$!; t0="$(date +%s)"
     while kill -0 "$DRY_PID" 2>/dev/null; do
         if [ $(( $(date +%s) - t0 )) -ge "$DRYRUN_TIMEOUT" ]; then
@@ -530,7 +553,7 @@ queue_again() {
         say "NOQUEUE is present in $RUN: not queueing another link"
         return 0
     fi
-    if MAXGPT_BEGIN="$1" MAXGPT_IF_NONE=1 $REQUEUE "$GPUS"; then
+    if MAXGPT_BEGIN="$1" MAXGPT_IF_NONE=1 $REQUEUE "$SPEC"; then
         say "asked for another $GPUS-GPU link $2"
     else
         say "could not queue another $GPUS-GPU link $2: queue one by hand (ACES.md 5.4)"
@@ -564,7 +587,7 @@ rm -f "$STOP"                                   # a stop request left over from 
 trap 'say "time limit near: asking the trainer to checkpoint and stop"; touch "$STOP"' USR1
 trap 'say "TERM received: asking the trainer to checkpoint and stop"; touch "$STOP"' TERM
 
-say "starting on $(hostname) with $GPUS GPU(s), config $CONFIG, commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+say "starting on $(hostname) with $GPUS GPU(s)$NODES_NOTE, config $CONFIG, commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 say "shards: train $TRAIN, validation $VAL, decay phase $ANNEAL; eval every $EVAL_EVERY steps, benchmarks every $SUITE_EVERY"
 T_START="$(date +%s)"
 $LAUNCH scripts/train.py --config "$CONFIG" \

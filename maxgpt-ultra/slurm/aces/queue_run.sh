@@ -21,6 +21,14 @@
 #       4       4      45,200        27
 #       8      16      66,000        20      (36,000 on 8 cores)
 #
+# --pvc also takes <GPUs>n<nodes>: one group spread over that many nodes whose cards are linked card to
+# card (8n2 = 4 + 4 cards on two `xelink4` nodes, 8n4 = 2 + 2 + 2 + 2 on four `xelink2` nodes). Such a link
+# trains from configs/ultra_pvc_nodes.yaml (the gradient in pieces of 512 MB; across nodes one piece of
+# 4 GiB or more came back wrong), is named maxgpt-ultra-p<GPUs>n<nodes>, keeps its notes in the run folder
+# under its own letters (RAN.n2p8 and the like), and counts each card as worth 23 (MAXGPT_PVC_WEIGHT
+# overrides): 2 + 2 linked cards on two nodes did 46,600 tokens per second, twice two cards on one node,
+# and 4 + 4 are estimated at about 80,000 against 66,000 for eight cards without a link (5 Dec 2026).
+#
 # The worth is what the links count with when they decide who trains (MAXGPT_GPU_WEIGHT in
 # slurm/pretrain_chain.sbatch); MAXGPT_PVC_WEIGHT overrides it for every size. A link of eight
 # cards gets two cores per card: next to the thread that feeds the card runs oneCCL's worker
@@ -84,14 +92,14 @@ while [ $# -gt 0 ]; do
 done
 ME="${USER:-$(id -un)}"
 if [ -n "$WAKE" ]; then
-    for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk '$2 ~ /^maxgpt-ultra-[gp][0-9]+(-[0-9]+m)?$/ {print $1}'); do
+    for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk '$2 ~ /^maxgpt-ultra-[gp][0-9]+(n[0-9]+)?(-[0-9]+m)?$/ {print $1}'); do
         if [ -n "$DRY" ]; then echo "would run: scontrol update JobId=$id StartTime=now"; continue; fi
         scontrol update JobId="$id" StartTime=now && echo "link $id may start as soon as it can"
     done
     [ $# -eq 0 ] && exit 0
 fi
 if [ -z "$ACCOUNT" ] || [ $# -eq 0 ]; then
-    echo "usage: [MAXGPT_PAUSE_AT_STEP=<step>] bash slurm/aces/queue_run.sh [-n] [--no-pause] [--once] [--wake] [--pvc] -A <account> <GPUs>[@<time limit>] ...   (GPUs: 1, 2, 4 or 8)"
+    echo "usage: [MAXGPT_PAUSE_AT_STEP=<step>] bash slurm/aces/queue_run.sh [-n] [--no-pause] [--once] [--wake] [--pvc] -A <account> <GPUs>[n<nodes>][@<time limit>] ...   (GPUs: 1, 2, 4 or 8)"
     exit 2
 fi
 cd "$(dirname "$0")/../.." || exit 1
@@ -130,9 +138,21 @@ to_seconds() {
 }
 
 # Every request is checked before anything is submitted.
+# split_spec SPEC -> g (GPUs in all), nn (nodes), t (limit or ""), pn (GPUs on each node)
+split_spec() {
+    g="${1%%@*}"; t=""; case "$1" in *@*) t="${1#*@}";; esac
+    nn=1; case "$g" in *n*) nn="${g#*n}"; g="${g%%n*}";; esac
+    pn="$g"; is_count "$nn" && [ "$nn" -gt 1 ] && pn=$((g / nn))
+    return 0
+}
 for spec in "$@"; do
-    g="${spec%%@*}"; t=""; case "$spec" in *@*) t="${spec#*@}";; esac
+    split_spec "$spec"
     case "$g" in 1|2|4|8) ;; *) echo "the GPU count must be 1, 2, 4 or 8 (a step is 64 micro-batches, shared equally): $spec"; exit 2;; esac
+    if [ "$nn" != 1 ]; then
+        [ -n "$PVC" ] || { echo "a link over several nodes is for the Intel cards (--pvc): $spec"; exit 2; }
+        { is_count "$nn" && [ "$nn" -gt 1 ] && [ $((pn * nn)) -eq "$g" ] && { [ "$pn" = 2 ] || [ "$pn" = 4 ]; }; } || {
+            echo "a link over several nodes is <GPUs>n<nodes> with 2 or 4 linked cards on each node (8n2, 8n4, 4n2): $spec"; exit 2; }
+    fi
     case "$spec" in *@*) [ -n "$t" ] || { echo "no time limit after the @: $spec"; exit 2; };; esac
     t="${t:-${MAXGPT_TIME:-$TWO_DAYS}}"
     secs="$(to_seconds "$t")" && [ "$secs" -ge 600 ] && [ "$secs" -le "$TWO_DAYS_S" ] || {
@@ -155,10 +175,11 @@ fi
 AGAIN="bash slurm/aces/queue_run.sh${NOPAUSE:+ --no-pause}${PVC:+ --pvc} -A $ACCOUNT"
 [ -n "$ONCE" ] && AGAIN=""
 for spec in "$@"; do
-    g="${spec%%@*}"; t=""; case "$spec" in *@*) t="${spec#*@}";; esac
+    split_spec "$spec"
     t="${t:-${MAXGPT_TIME:-$TWO_DAYS}}"
     secs="$(to_seconds "$t")"
-    name="maxgpt-ultra-$LETTER$g"; [ "$secs" -eq "$TWO_DAYS_S" ] || name="$name-$((secs / 60))m"
+    name="maxgpt-ultra-$LETTER$g"; [ "$nn" -gt 1 ] && name="${name}n$nn"
+    [ "$secs" -eq "$TWO_DAYS_S" ] || name="$name-$((secs / 60))m"
     # The job is told to stop this long before its limit: time for the step in hand and the last
     # checkpoint. A tenth of the limit, between 5 and 15 minutes.
     lead=$((secs / 10)); [ "$lead" -gt 900 ] && lead=900; [ "$lead" -lt 300 ] && lead=300
@@ -174,21 +195,25 @@ for spec in "$@"; do
             continue
         fi
     fi
-    cores="$CORES"; card=()
-    if [ -n "$PVC" ]; then
+    cores="$CORES"; card=(); where=()
+    if [ -n "$PVC" ] && [ "$nn" -gt 1 ]; then     # one group over nn nodes with pn linked cards each
+        cores="${MAXGPT_PVC_CORES_PER_GPU:-2}"
+        card=(MAXGPT_CONFIG="${MAXGPT_PVC_NODES_CONFIG:-configs/ultra_pvc_nodes.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-23}" MAXGPT_CARD_TAG="n${nn}p")
+        where=(--nodes="$nn" --ntasks-per-node=1 --constraint="xelink$pn")
+    elif [ -n "$PVC" ]; then
         cores="${MAXGPT_PVC_CORES_PER_GPU:-$(pvc_cores "$g")}"
         card=(MAXGPT_CONFIG="${MAXGPT_PVC_CONFIG:-configs/ultra_pvc.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-$(pvc_weight "$g")}" MAXGPT_CARD_TAG=p)
     fi
-    cmd=(sbatch --parsable -A "$ACCOUNT" -J "$name" ${PART[@]+"${PART[@]}"} --gres="$GRES:$g"
-         --cpus-per-task="$((g * cores))" --mem="$((32 + g * MEM))G" -t "$t" --signal="B:USR1@$lead")
+    cmd=(sbatch --parsable -A "$ACCOUNT" -J "$name" ${PART[@]+"${PART[@]}"} ${where[@]+"${where[@]}"} --gres="$GRES:$pn"
+         --cpus-per-task="$((pn * cores))" --mem="$((32 + pn * MEM))G" -t "$t" --signal="B:USR1@$lead")
     off="$EXCLUDE"
-    if [ -n "$PVC" ] && [ "$g" -gt 1 ]; then      # only nodes with exactly g Intel cards (see the top of this file)
+    if [ -n "$PVC" ] && [ "$pn" -gt 1 ]; then     # only nodes with exactly pn Intel cards (see the top of this file)
         nodes="$(sinfo -p pvc -h -N -o "%N %G" 2>/dev/null | sort -u)"
-        if ! echo "$nodes" | grep -q "gpu:pvc:$g\([^0-9]\|\$\)"; then
-            echo "no node with exactly $g Intel cards is listed by sinfo: not queueing a $g-card link (a job that shares its node's cards cannot start its trainer)"
+        if ! echo "$nodes" | grep -q "gpu:pvc:$pn\([^0-9]\|\$\)"; then
+            echo "no node with exactly $pn Intel cards is listed by sinfo: not queueing a $g-card link (a job that shares its node's cards cannot start its trainer)"
             exit 1
         fi
-        other="$(echo "$nodes" | awk -v g="$g" '{n = 0; if (match($2, /gpu:pvc:[0-9]+/)) {s = substr($2, RSTART, RLENGTH); sub(/.*:/, "", s); n = s + 0} if (n != g) print $1}' | paste -sd, -)"
+        other="$(echo "$nodes" | awk -v g="$pn" '{n = 0; if (match($2, /gpu:pvc:[0-9]+/)) {s = substr($2, RSTART, RLENGTH); sub(/.*:/, "", s); n = s + 0} if (n != g) print $1}' | paste -sd, -)"
         [ -n "$other" ] && off="$other${off:+,$off}"
     fi
     [ -n "$off" ] && cmd+=(--exclude="$off")

@@ -1230,5 +1230,71 @@ got="$(settings SLURM_JOB_PARTITION=pvc MAXGPT_CONFIG=configs/mine.yaml MAXGPT_C
 [ "$got" = "xpu|python scripts/gpu_preflight.py --min-free-gb 40|maxgpt-inductor-cache-xpu|configs/mine.yaml|3" ] || fail "settings with choices of the submitter's own: '$got'"
 grep -q "^load GCCcore" "$T/modules.log" && [ "$(head -n 1 "$T/modules.log")" = purge ] || fail "settings: the modules must be loaded after a purge: $(cat "$T/modules.log")"
 
+echo "[34] a job over several nodes: all its cards count, every node is checked, one group is launched over all of them"
+cat > "$T/bin/srun" <<'SR'
+#!/bin/bash
+echo "$*" >> "$SRUN_LOG"
+case "$*" in *gpu_preflight*) exit "${SRUN_PRE_RC:-0}";; esac
+exit 0
+SR
+chmod +x "$T/bin/srun"
+H33="$(hostname -s)"
+s33() { local run="$1"; shift; mkdir -p "$T/$run"; ( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq" SRUN_LOG="$T/$run/SRUN" MAXGPT_ROOT="$T" $FAST MAXGPT_RUN="$run" SLURM_CPUS_PER_TASK=8 "SLURM_JOB_NODELIST=n[1-2]" "MAXGPT_PREFLIGHT=python scripts/gpu_preflight.py --min-free-gb 40" "$@" && bash "$SCRIPT" ) > "$T/$run.log" 2>&1; }
+s33 r33a SLURM_JOB_ID=241 SLURM_GPUS_ON_NODE=4 SLURM_JOB_NUM_NODES=2
+grep -q "with 8 GPU(s) on 2 nodes (n\[1-2\]), config" "$T/r33a.log" || fail "r33a: two nodes of four cards are eight: $(cat "$T/r33a.log")"
+[ "$(sed -n 1p "$T/r33a/SRUN")" = "--nodes=2 --ntasks=2 --ntasks-per-node=1 --cpus-per-task=8 --input=none python scripts/gpu_preflight.py --min-free-gb 40" ] \
+    || fail "r33a: the cards of every node are checked first: $(cat "$T/r33a/SRUN")"
+sed -n 2p "$T/r33a/SRUN" | grep -q -F -- "--nodes=2 --ntasks=2 --ntasks-per-node=1 --cpus-per-task=8 --input=none --kill-on-bad-exit=1 bash slurm/node_launch.sh 4 2 $H33:21241 run-241 scripts/train.py --config " \
+    || fail "r33a: one group over both nodes, four processes on each, meeting on this node: $(cat "$T/r33a/SRUN")"
+[ "$(grep -c . "$T/r33a/SRUN")" = 2 ] || fail "r33a: $(cat "$T/r33a/SRUN")"
+# four nodes of two cards
+s33 r33b SLURM_JOB_ID=9243 SLURM_GPUS_ON_NODE=2 SLURM_JOB_NUM_NODES=4 MAXGPT_GPUS=2
+grep -q "MAXGPT_GPUS is 2 but this job was given 8 GPU(s): using 8" "$T/r33b.log" && grep -q "with 8 GPU(s) on 4 nodes" "$T/r33b.log" || fail "r33b: $(cat "$T/r33b.log")"
+grep -q -F -- "--nodes=4 --ntasks=4 --ntasks-per-node=1 --cpus-per-task=8 --input=none --kill-on-bad-exit=1 bash slurm/node_launch.sh 2 4 $H33:21243 run-9243 scripts/train.py " "$T/r33b/SRUN" || fail "r33b: $(cat "$T/r33b/SRUN")"
+# a card that fails on one node: the job trains nowhere and leaves the run to the others
+s33 r33c SLURM_JOB_ID=244 SLURM_GPUS_ON_NODE=4 SLURM_JOB_NUM_NODES=2 SRUN_PRE_RC=1; rc=$?
+[ $rc -eq 8 ] && grep -q "the check of this job's cards failed (srun --nodes=2 " "$T/r33c.log" && ! grep -q node_launch "$T/r33c/SRUN" \
+    || fail "r33c: rc=$rc $(cat "$T/r33c.log") $(cat "$T/r33c/SRUN")"
+# one node is one node: no srun, the usual launcher, and the check where it always ran
+mkdir -p "$T/r33d"
+( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq" SRUN_LOG="$T/r33d/SRUN" PY_ARGS="$T/r33d/PYARGS" MAXGPT_ROOT="$T" $FAST MAXGPT_RUN=r33d SLURM_JOB_ID=245 SLURM_GPUS_ON_NODE=4 SLURM_JOB_NUM_NODES=1 && bash "$SCRIPT" ) > "$T/r33d.log" 2>&1
+[ ! -e "$T/r33d/SRUN" ] && grep -q -F -- " --nproc_per_node=4 scripts/train.py " "$T/r33d/PYARGS" && ! grep -q " nodes (" "$T/r33d.log" || fail "r33d: $(cat "$T/r33d.log")"
+# outside Slurm a node count in the environment means nothing
+mkdir -p "$T/r33e"
+( cd "$T" && export PATH="$T/bin:$PATH" SRUN_LOG="$T/r33e/SRUN" PY_ARGS="$T/r33e/PYARGS" MAXGPT_ROOT="$T" $FAST MAXGPT_RUN=r33e SLURM_JOB_NUM_NODES=2 MAXGPT_GPUS=2 && bash "$SCRIPT" ) > "$T/r33e.log" 2>&1
+[ ! -e "$T/r33e/SRUN" ] && grep -q -F -- " --nproc_per_node=2 scripts/train.py " "$T/r33e/PYARGS" || fail "r33e: $(cat "$T/r33e.log")"
+# its successors are of its own kind: <GPUs>n<nodes>
+mkdir -p "$T/r33f"
+( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq" SRUN_LOG="$T/r33f/SRUN" MAXGPT_ROOT="$T" MAXGPT_LAUNCH="$T/fake_launch.sh" $FAST MAXGPT_RUN=r33f SLURM_JOB_ID=246 SLURM_GPUS_ON_NODE=4 SLURM_JOB_NUM_NODES=2 FAKE_MODE=finish MAXGPT_LIMIT_S=36000 "$RQ" RQ_LOG="$T/r33f.rq" && bash "$SCRIPT" ) > "$T/r33f.log" 2>&1
+[ "$(rq r33f | head -n 1 | sed 's/.*|args=//')" = 8n2 ] || fail "r33f: the successor of an 8-card job over two nodes is one too: '$(rq r33f)' $(cat "$T/r33f.log")"
+
+echo "[35] queue_run.sh --pvc <GPUs>n<nodes>: one group over linked nodes, with its own name, config, notes and worth"
+rm -f "$T/sb.log" "$T/sb.log.env"
+printf 'n1 gpu:pvc:8\nn2 gpu:pvc:4\nn3 gpu:pvc:4(S:0)\nn4 gpu:pvc:2\nn5 gpu:pvc:2\n' > "$T/sq5/sinfo"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 8n2 8n4@0:55:00)"; rc=$?
+[ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 2 ] || fail "nodes: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
+sbhas "8|19072| --parsable -A acct9 -J maxgpt-ultra-p8n2 -p pvc --nodes=2 --ntasks-per-node=1 --constraint=xelink4 --gres=gpu:pvc:4 --cpus-per-task=8 --mem=128G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n4,n5 slurm/aces/pretrain.sbatch "
+sbhas "8|19072| --parsable -A acct9 -J maxgpt-ultra-p8n4-55m -p pvc --nodes=4 --ntasks-per-node=1 --constraint=xelink2 --gres=gpu:pvc:2 --cpus-per-task=4 --mem=80G -t 0:55:00 --signal=B:USR1@330 --exclude=n1,n2,n3 slurm/aces/pretrain.sbatch "
+grep -q "card=n2p/23/configs/ultra_pvc_nodes.yaml .*requeue=\[bash slurm/aces/queue_run.sh --pvc -A acct9\]$" "$T/sb.log.env" \
+    && grep -q "card=n4p/23/configs/ultra_pvc_nodes.yaml " "$T/sb.log.env" || fail "nodes: each link must be told its config, its letters and its worth: $(cat "$T/sb.log.env")"
+for bad in 8n3 2n2 8n8 3n1 8nx 8n 4n4; do
+    rm -f "$T/sb.log"
+    out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 "$bad" 2>&1)"; rc=$?
+    [ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] && [ "$(echo "$out" | grep -c .)" = 1 ] || fail "nodes: '$bad' must be refused with one line before anything is submitted: rc=$rc $out"
+done
+rm -f "$T/sb.log"                                  # and without --pvc: H100 nodes have no such links
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" -A acct9 8n2 2>&1)"; rc=$?
+[ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "a link over several nodes is for the Intel cards (--pvc): 8n2" || fail "nodes: an H100 link over several nodes must be refused: rc=$rc $out"
+rm -f "$T/sb.log"                                  # 4n2: two nodes of two linked cards
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" bash "$QR" --no-pause --pvc -A acct9 4n2)"
+sbhas "4|unset| --parsable -A acct9 -J maxgpt-ultra-p4n2 -p pvc --nodes=2 --ntasks-per-node=1 --constraint=xelink2 --gres=gpu:pvc:2 --cpus-per-task=4 --mem=80G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n2,n3 slurm/aces/pretrain.sbatch "
+rm -f "$T/sb.log"; printf 'n1 gpu:pvc:8\nn4 gpu:pvc:2\n' > "$T/sq5/sinfo"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 8n2)"; rc=$?
+[ $rc -eq 1 ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "no node with exactly 4 Intel cards" || fail "nodes: without four-card nodes no 8n2 link: rc=$rc $out"
+printf '#!/bin/bash\necho "4001 maxgpt-ultra-p8n2"; echo "4002 maxgpt-ultra-p8n4-55m"; echo "4003 maxgpt-ultra-p8nx"\n' > "$T/bin/squeue.wake"
+rm -f "$T/sc.log"; mkdir -p "$T/bin33"; cp "$T/bin/squeue.wake" "$T/bin33/squeue"; chmod +x "$T/bin33/squeue"
+PATH="$T/bin33:$T/bin:$PATH" SC_LOG="$T/sc.log" bash "$QR" --wake > /dev/null 2>&1
+[ "$(grep -c . "$T/sc.log" 2>/dev/null)" = 2 ] && grep -q "JobId=4001 " "$T/sc.log" && grep -q "JobId=4002 " "$T/sc.log" || fail "nodes wake: the links over several nodes are woken too: $(cat "$T/sc.log" 2>&1)"
+
 rm -rf "$T"
 echo "ALL CHECKS PASSED"

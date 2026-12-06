@@ -1,0 +1,9 @@
+# The same run on Intel cards spread over several nodes whose cards are linked (Slurm features xelink4 or
+# xelink2): one group of, for example, 4 + 4 or 2 + 2 + 2 + 2 cards. Only the size of the pieces in which
+# the gradient goes to the other cards differs from ultra_pvc.yaml: across nodes one piece of 4 GiB or more
+# came back wrong, and the whole gradient is 4,171 MB, so it travels in pieces of 512 MB, which were exact
+# and fast across two nodes (46,600 tokens per second on 2 + 2 cards against 25,500 with 25 MB pieces,
+# 5 Dec 2026). Every job proves its pieces on its own nodes before it trains (train/dist.py).
+extends: ultra_pvc.yaml
+train:
+  ddp_bucket_mb: 512

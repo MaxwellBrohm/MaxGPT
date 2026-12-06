@@ -96,13 +96,16 @@ def worker(mode: str) -> None:
     def prove(n, dev, mb):
         calls.append((n, mb))
         hit = far_end if rank == who else None
+        if kind in ("pieceswrong", "piecesboth"):        # across nodes: the 40 MB pieces damaged, or those and the 25 MB ones
+            return real(n, dev, mb, settle=0.05, tamper=hit if (mb == 40 or kind == "piecesboth") else None)
         if kind in ("onewrong", "bothwrong"):
             return real(n, dev, mb, settle=0.05, tamper=hit if (mb == 0 or kind == "bothwrong") else None)
         if kind in ("spoiled", "spoiledboth"):
             return real(n, dev, mb, settle=0.05, spoil=hit if (mb == 0 or kind == "spoiledboth") else None)
         return real(n, dev, mb, settle=0.05)
 
-    setting = {"number": 40, "unset": None, "other": "25"}.get(kind, " Whole " if kind == "spelled" else "whole")
+    setting = {"number": 40, "unset": None, "other": "25", "small": 25, "pieceswrong": 40, "piecesboth": 40,
+               "huge": 4096}.get(kind, " Whole " if kind == "spelled" else "whole")
     try:
         got = D.settle_bucket_setting(model, setting, prove=prove)
         print(f"[w{rank}] RESULT {got!r} after {len(calls)} test exchange(s) {calls}", flush=True)
@@ -337,12 +340,32 @@ def test_trainer_check() -> None:
                "| after 0 test exchange(s) []")
     assert results(outs) == [refused] * 4, results(outs)
 
-    print("[11] any other setting passes through untouched and untested, across nodes too")
-    for mode, want in (("number", "40"), ("unset", "None"), ("other", "'25'")):
-        for per_node in (0, 1):
+    print("[11] on one node any other setting passes through untouched and untested; across nodes so do PyTorch's own pieces")
+    for mode, want in (("number", "40"), ("unset", "None"), ("other", "'25'"), ("small", "25")):
+        for per_node in ((0, 1) if mode != "number" else (0,)):
             outs = settle(2, mode, per_node=per_node)
             assert results(outs) == [f"RESULT {want} after 0 test exchange(s) []"] * 2, (mode, per_node, results(outs))
             assert "[train" not in "".join(outs)
+
+    print("[12] across nodes, pieces above 25 MB are proven on those nodes first, and kept only if exact")
+    n12 = MODEL_IN * MODEL_OUT + MODEL_OUT
+    outs = settle(4, "number", per_node=2)
+    assert results(outs) == [f"RESULT 40 after 1 test exchange(s) [({n12}, 40.0)]"] * 4, results(outs)
+    said = "".join(outs)
+    assert said.count("[train] exchange check across nodes:") == 1 and "in 2 pieces of 40 MB came back right in every value on all 4 processes" in said, said[-1500:]
+    outs = settle(4, "pieceswrong:3", per_node=2)                    # one process hands in a damaged piece: every process sees it
+    assert results(outs) == [f"RESULT None after 2 test exchange(s) [({n12}, 40.0), ({n12}, 25.0)]"] * 4, results(outs)
+    said = "".join(outs)
+    assert said.count("[train] EXCHANGE CHECK FAILED:") == 1 and "in pieces of 40 MB came back with wrong values on 4 of 4 processes across nodes" in said \
+        and "ddp_bucket_mb: 40 is set aside for this job" in said, said[-1500:]
+    outs = settle(4, "piecesboth:1", per_node=2)
+    assert all(r.startswith("RAISED the exchange between these nodes is not exact:") and "on 4 of 4 processes in pieces of 40 MB and on 4 in pieces of 25 MB" in r
+               for r in results(outs)), results(outs)
+    outs = settle(4, "huge", per_node=2)                              # at or above 4 GiB: refused before any exchange
+    assert all(r.startswith("RAISED ddp_bucket_mb: 4096 for a group of 4 processes across nodes") and r.endswith("| after 0 test exchange(s) []")
+               for r in results(outs)), results(outs)
+    outs = settle(2, "huge", per_node=0)                              # on one node a number is still the config's business
+    assert results(outs) == ["RESULT 4096 after 0 test exchange(s) []"] * 2, results(outs)
 
 
 if __name__ == "__main__":

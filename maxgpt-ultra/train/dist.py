@@ -52,7 +52,7 @@ def init_distributed(device: str | None = None) -> dict:
         torch.cuda.set_device(local_rank)
     elif on_xpu:
         torch.xpu.set_device(local_rank)
-        pin_xccl_workers(world)
+        pin_xccl_workers(int(os.environ.get("LOCAL_WORLD_SIZE", world)))   # one core per process OF THIS NODE
     # a long timeout: rank 0 alone runs eval + checkpoint saves while the others wait at the
     # next all-reduce, and a 1B checkpoint to a busy shared disk can take a while
     dist.init_process_group(backend=backend, timeout=datetime.timedelta(minutes=60))
@@ -191,6 +191,9 @@ def prove_exchange(n_values: int, device, pieces_mb: float = 0.0, settle: float 
             "wrong_here": X.any_wrong(res["readings"]), "mine": mine}
 
 
+ACROSS_NODES_LIMIT_MB = 4096   # one piece at or above 4 GiB came back wrong across nodes (5 Dec 2026)
+
+
 def settle_bucket_setting(model: torch.nn.Module, setting, say=None, prove=None, environ=None):
     """The `ddp_bucket_mb` this process group really uses. Everything but "whole" comes back as
     it is. "whole" (the gradient as one piece of several GB) comes back only where it has just
@@ -208,11 +211,20 @@ def settle_bucket_setting(model: torch.nn.Module, setting, say=None, prove=None,
 
     The processes vote, so all of them reach the same answer. Not distributed -> the setting as
     it is (there is no exchange). Why per job: the proof made by hand covered one node of three
-    kinds, and the cluster turned out to have more kinds than that."""
-    if not is_distributed() or not isinstance(setting, str) or setting.strip().lower() != "whole":
+    kinds, and the cluster turned out to have more kinds than that.
+
+    A group across nodes with a number above 25 MB: see _settle_across_nodes."""
+    if not is_distributed():
+        return setting
+    whole = isinstance(setting, str) and setting.strip().lower() == "whole"
+    numeric = isinstance(setting, (int, float)) and not isinstance(setting, bool) and setting > 25
+    if not whole and not (numeric and spans_nodes(environ)):
         return setting
     say = say or (lambda line: print(line, flush=True))
     world = world_size()
+    if numeric:
+        # across nodes, pieces larger than PyTorch's own: proven on these nodes first (_settle_across_nodes)
+        return _settle_across_nodes(model, float(setting), setting, say, prove or prove_exchange)
     if spans_nodes(environ):
         env = os.environ if environ is None else environ
         raise RuntimeError(f"ddp_bucket_mb: whole is for one node, and this group of {world} processes has "
@@ -243,6 +255,45 @@ def settle_bucket_setting(model: torch.nn.Module, setting, say=None, prove=None,
         say(f"[train r{rank()}] EXCHANGE CHECK, {pieces['pieces']} pieces of 25 MB: {pieces['mine']}")
     raise RuntimeError(f"the exchange between these cards is not exact: one piece of {size} came back wrong on "
                        f"{one['failed']} of {world} processes and pieces of 25 MB on {pieces['failed']}. "
+                       f"Nothing trained here could be trusted.")
+
+
+def _settle_across_nodes(model, mb: float, setting, say, prove):
+    """A group that spans nodes, with pieces larger than PyTorch's own. Across nodes one piece of
+    4 GiB or more came back wrong in most of its values, and pieces of 512 MB came back right
+    (docs/aces_field_notes.md, 11). So a size at or above the line is refused, and any other is
+    proven on these nodes first, the way the gradient will travel: right -> kept; wrong -> the
+    same test in 25 MB pieces, which are used if right; both wrong -> the job stops."""
+    world = world_size()
+    if mb >= ACROSS_NODES_LIMIT_MB:
+        raise RuntimeError(f"ddp_bucket_mb: {setting} for a group of {world} processes across nodes: a piece of "
+                           f"{ACROSS_NODES_LIMIT_MB:,} MB or more came back wrong across nodes (docs/aces_field_notes.md, "
+                           f"section 11). Use 512.")
+    dev = next(model.parameters()).device
+    n = gradient_values(model)
+    size = f"{n:,} values ({n * 4 / 2 ** 20:,.0f} MB)"
+    t0 = time.time()
+    got = prove(n, dev, mb)
+    if got["failed"] == 0:
+        if is_main():
+            say(f"[train] exchange check across nodes: {size} in {got['pieces']} pieces of {mb:g} MB came back right in "
+                f"every value on all {world} processes (the exchange took {got['secs']:.2f} s, the check "
+                f"{time.time() - t0:.1f} s), so the gradient travels in pieces of {mb:g} MB")
+        return setting
+    if got["wrong_here"]:
+        say(f"[train r{rank()}] EXCHANGE CHECK, {got['pieces']} pieces of {mb:g} MB: {got['mine']}")
+    small = prove(n, dev, 25.0)
+    if small["failed"] == 0:
+        if is_main():
+            say(f"[train] EXCHANGE CHECK FAILED: {size} in pieces of {mb:g} MB came back with wrong values on "
+                f"{got['failed']} of {world} processes across nodes. In {small['pieces']} pieces of 25 MB it came back "
+                f"right on all of them, so ddp_bucket_mb: {setting} is set aside for this job and the gradient travels "
+                f"in pieces of 25 MB (slow across nodes, but exact).")
+        return None
+    if small["wrong_here"]:
+        say(f"[train r{rank()}] EXCHANGE CHECK, {small['pieces']} pieces of 25 MB: {small['mine']}")
+    raise RuntimeError(f"the exchange between these nodes is not exact: {size} came back wrong on {got['failed']} of "
+                       f"{world} processes in pieces of {mb:g} MB and on {small['failed']} in pieces of 25 MB. "
                        f"Nothing trained here could be trusted.")
 
 
