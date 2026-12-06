@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import sys
 import time
 
 import torch
@@ -368,9 +369,27 @@ def fingerprints_agree(lo: list, hi: list, rel_tol: float = 1e-9) -> bool:
     return True
 
 
-def cleanup() -> None:
-    if is_distributed():
-        dist.destroy_process_group()
+def cleanup(environ=None, leave=None) -> None:
+    """The last thing an entry script does: leave the process group.
+
+    A group of Intel cards over several nodes does not survive a normal exit. On 6 Dec 2026 (4 + 4
+    cards on two nodes, PyTorch 2.15, XCCL over psm3) the trainer finished, destroyed its group, and
+    then every process died with SIGSEGV while Python and the libraries were shutting down: nothing
+    was lost, but the launcher reported a failed run, and the job chain reads that as a trial that did
+    not pass. The same run ended with exit code 0 when every process, after one last barrier, left at
+    once with os._exit(0). A group that had only exchanged a tensor ended cleanly either way, and so
+    does any group on one node, so only this case leaves the short way: output flushed, the group not
+    destroyed, no exit handlers run. Whatever must be on disk has to be there before this is called.
+    `leave` stands in for os._exit in tests."""
+    if not is_distributed():
+        return
+    if _flag_device() == "xpu" and spans_nodes(environ):
+        barrier()                                        # nobody leaves while another still exchanges
+        sys.stdout.flush()
+        sys.stderr.flush()
+        (leave or os._exit)(0)
+        return
+    dist.destroy_process_group()
 
 
 def all_reduce_sum(t: torch.Tensor) -> torch.Tensor:

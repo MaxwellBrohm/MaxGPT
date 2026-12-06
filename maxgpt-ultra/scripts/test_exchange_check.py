@@ -12,6 +12,9 @@ with right 25 MB pieces sets the setting aside on EVERY process, also when one p
 the damage; wrong pieces as well stop the job; a group that spans nodes is refused before any
 exchange; and any other setting passes through untouched and untested.
 
+And the way out (cleanup in train/dist.py): a group of Intel cards over several nodes leaves by a
+barrier and a hard exit with code 0, every other group by destroying itself.
+
     python scripts/test_exchange_check.py
 """
 import os
@@ -368,6 +371,63 @@ def test_trainer_check() -> None:
     assert results(outs) == ["RESULT 4096 after 0 test exchange(s) []"] * 2, results(outs)
 
 
+LEAVER = """
+import atexit, sys
+sys.path.insert(0, {root!r})
+from train import dist as D
+atexit.register(lambda: print("AN EXIT HANDLER RAN", flush=True))
+D.is_distributed = lambda: True
+D._flag_device = lambda: {device!r}
+D.barrier = lambda: print("barrier", flush=True)
+D.dist.destroy_process_group = lambda: print("destroyed", flush=True)
+sys.stdout.write("written and not flushed\\n")
+D.cleanup(environ={env!r})
+print("came back from cleanup", flush=True)
+"""
+
+
+def test_leaving() -> None:
+    sys.path.insert(0, ROOT)
+    from train import dist as D
+
+    print("[13] leaving the group: across nodes on Intel cards a barrier, the output flushed, then a hard exit; everywhere else the group is destroyed")
+    two, one = {"WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "4"}, {"WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8"}
+
+    class Out:                                          # stands in for a stream: only says when it was flushed
+        def __init__(self, name, calls): self.name, self.calls = name, calls
+        def flush(self): self.calls.append("flush " + self.name)
+        def write(self, text): pass
+
+    saved = (D.is_distributed, D._flag_device, D.barrier, D.dist.destroy_process_group)
+    try:
+        for distributed, device, env, want in [
+                (True, "xpu", two, ["barrier", "flush out", "flush err", ("leave", 0)]),
+                (True, "xpu", one, ["destroy"]),          # one node: the ordinary way
+                (True, "cuda", two, ["destroy"]),         # other cards across nodes: not known to crash, so the ordinary way
+                (True, "cpu", two, ["destroy"]),
+                (False, "xpu", two, [])]:                 # one process: nothing to leave
+            calls = []
+            D.is_distributed = lambda d=distributed: d
+            D._flag_device = lambda v=device: v
+            D.barrier = lambda: calls.append("barrier")
+            D.dist.destroy_process_group = lambda: calls.append("destroy")
+            out, err = sys.stdout, sys.stderr
+            sys.stdout, sys.stderr = Out("out", calls), Out("err", calls)
+            try:
+                D.cleanup(environ=env, leave=lambda code: calls.append(("leave", code)))
+            finally:
+                sys.stdout, sys.stderr = out, err
+            assert calls == want, (distributed, device, env, calls)
+    finally:
+        D.is_distributed, D._flag_device, D.barrier, D.dist.destroy_process_group = saved
+
+    # the real exit, in a process of its own: code 0, what was written is out, and nothing runs after it
+    for device, env, want in [("xpu", two, ["written and not flushed", "barrier"]),
+                              ("xpu", one, ["written and not flushed", "destroyed", "came back from cleanup", "AN EXIT HANDLER RAN"])]:
+        r = subprocess.run([sys.executable, "-c", LEAVER.format(root=ROOT, device=device, env=env)], capture_output=True, text=True, timeout=300)
+        assert r.returncode == 0 and r.stdout.split("\n")[:-1] == want, (device, env, r.returncode, r.stdout, r.stderr[-800:])
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--worker":
         worker(sys.argv[2])
@@ -375,4 +435,5 @@ if __name__ == "__main__":
     test_units()
     test_group()
     test_trainer_check()
+    test_leaving()
     print("ALL CHECKS PASSED")
