@@ -1275,7 +1275,7 @@ out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_ST
 [ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 2 ] || fail "nodes: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
 sbhas "8|19072| --parsable -A acct9 -J maxgpt-ultra-p8n2 -p pvc --nodes=2 --ntasks-per-node=1 --constraint=xelink4 --gres=gpu:pvc:4 --cpus-per-task=8 --mem=128G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n4,n5 slurm/aces/pretrain.sbatch "
 sbhas "8|19072| --parsable -A acct9 -J maxgpt-ultra-p8n4-55m -p pvc --nodes=4 --ntasks-per-node=1 --constraint=xelink2 --gres=gpu:pvc:2 --cpus-per-task=4 --mem=80G -t 0:55:00 --signal=B:USR1@330 --exclude=n1,n2,n3 slurm/aces/pretrain.sbatch "
-grep -q "card=n2p/23/configs/ultra_pvc_nodes.yaml .*requeue=\[bash slurm/aces/queue_run.sh --pvc -A acct9\]$" "$T/sb.log.env" \
+grep -q "card=n2p/26/configs/ultra_pvc_nodes.yaml .*requeue=\[bash slurm/aces/queue_run.sh --pvc -A acct9\]$" "$T/sb.log.env" \
     && grep -q "card=n4p/23/configs/ultra_pvc_nodes.yaml " "$T/sb.log.env" || fail "nodes: each link must be told its config, its letters and its worth: $(cat "$T/sb.log.env")"
 for bad in 8n3 2n2 8n8 3n1 8nx 8n 4n4; do
     rm -f "$T/sb.log"
@@ -1288,6 +1288,10 @@ out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_ST
 rm -f "$T/sb.log"                                  # 4n2: two nodes of two linked cards
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" bash "$QR" --no-pause --pvc -A acct9 4n2)"
 sbhas "4|unset| --parsable -A acct9 -J maxgpt-ultra-p4n2 -p pvc --nodes=2 --ntasks-per-node=1 --constraint=xelink2 --gres=gpu:pvc:2 --cpus-per-task=4 --mem=80G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n2,n3 slurm/aces/pretrain.sbatch "
+grep -q "card=n2p/28/configs/ultra_pvc_nodes.yaml " "$T/sb.log.env" || fail "nodes: 2 + 2 cards are worth 28 each: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env"                  # the worth set by hand holds for every layout
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_WEIGHT=31 bash "$QR" --no-pause --pvc -A acct9 8n2 4n2 8n4)"
+[ "$(grep -c "p/31/configs/ultra_pvc_nodes.yaml " "$T/sb.log.env")" = 3 ] || fail "nodes: MAXGPT_PVC_WEIGHT is the worth of a card whatever the layout: $(cat "$T/sb.log.env")"
 rm -f "$T/sb.log"; printf 'n1 gpu:pvc:8\nn4 gpu:pvc:2\n' > "$T/sq5/sinfo"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 8n2)"; rc=$?
 [ $rc -eq 1 ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "no node with exactly 4 Intel cards" || fail "nodes: without four-card nodes no 8n2 link: rc=$rc $out"

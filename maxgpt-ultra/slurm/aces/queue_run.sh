@@ -25,9 +25,10 @@
 # card (8n2 = 4 + 4 cards on two `xelink4` nodes, 8n4 = 2 + 2 + 2 + 2 on four `xelink2` nodes). Such a link
 # trains from configs/ultra_pvc_nodes.yaml (the gradient in pieces of 512 MB; across nodes one piece of
 # 4 GiB or more came back wrong), is named maxgpt-ultra-p<GPUs>n<nodes>, keeps its notes in the run folder
-# under its own letters (RAN.n2p8 and the like), and counts each card as worth 23 (MAXGPT_PVC_WEIGHT
-# overrides): 2 + 2 linked cards on two nodes did 46,600 tokens per second, twice two cards on one node,
-# and 4 + 4 are estimated at about 80,000 against 66,000 for eight cards without a link (5 Dec 2026).
+# under its own letters (RAN.n2p8 and the like), and counts each card as worth 26 for 4 + 4, 28 for 2 + 2
+# and 23 for four nodes of two, which are not measured (MAXGPT_PVC_WEIGHT overrides): 2 + 2 linked cards
+# on two nodes did 46,600 tokens per second, twice two cards on one node (5 Dec 2026), and 4 + 4 did
+# 87,400 against 66,000 for eight cards on one node without a link (6 Dec 2026).
 #
 # The worth is what the links count with when they decide who trains (MAXGPT_GPU_WEIGHT in
 # slurm/pretrain_chain.sbatch); MAXGPT_PVC_WEIGHT overrides it for every size. A link of eight
@@ -124,6 +125,9 @@ fi
 # in hundredths of an H100, and the cores each process needs.
 pvc_weight() { case "$1" in 1) echo 31;; 2) echo 28;; 4) echo 27;; *) echo 20;; esac; }
 pvc_cores() { case "$1" in 8) echo 2;; *) echo 1;; esac; }
+# The same worth for one group over linked nodes, by cards in all and nodes: 4 + 4 cards did 87,400
+# tokens per second (6 Dec 2026) and 2 + 2 did 46,600; four nodes of two are not measured.
+pvc_nodes_weight() { case "$1n$2" in 8n2) echo 26;; 4n2) echo 28;; *) echo 23;; esac; }
 is_count() { case "${1:-}" in ''|*[!0-9]*|0) return 1;; esac; return 0; }
 TWO_DAYS="2-00:00:00"; TWO_DAYS_S=172800
 
@@ -207,7 +211,7 @@ for spec in "$@"; do
     cores="$CORES"; card=(); where=()
     if [ -n "$PVC" ] && [ "$nn" -gt 1 ]; then     # one group over nn nodes with pn linked cards each
         cores="${MAXGPT_PVC_CORES_PER_GPU:-2}"
-        card=(MAXGPT_CONFIG="${MAXGPT_PVC_NODES_CONFIG:-configs/ultra_pvc_nodes.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-23}" MAXGPT_CARD_TAG="n${nn}p")
+        card=(MAXGPT_CONFIG="${MAXGPT_PVC_NODES_CONFIG:-configs/ultra_pvc_nodes.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-$(pvc_nodes_weight "$g" "$nn")}" MAXGPT_CARD_TAG="n${nn}p")
         where=(--nodes="$nn" --ntasks-per-node=1 --constraint="xelink$pn")
     elif [ -n "$PVC" ]; then
         cores="${MAXGPT_PVC_CORES_PER_GPU:-$(pvc_cores "$g")}"
