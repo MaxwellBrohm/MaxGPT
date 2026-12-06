@@ -59,6 +59,11 @@
 # Each kind has its own job name: maxgpt-ultra-g<GPUs> for a two-day link, and
 # maxgpt-ultra-g<GPUs>-<minutes>m for any other limit. Run this again for more links.
 #
+# A second run on the same account needs names of its own, or its links and the first run's take
+# each other for their own kind (one skips its successor because the other's waits, and --wake
+# wakes both): put MAXGPT_NAME=<name> in front, next to MAXGPT_RUN, and the jobs are called
+# <name>-p4 and so on. A link hands the name on to its successors.
+#
 # Cores: a job's place in the queue falls with the CPU-hours its account has used (GPUs do not
 # count), so each GPU gets only the cores it needs. MAXGPT_CORES_PER_GPU (H100 links) and
 # MAXGPT_MEM_G_PER_GPU override the defaults below; MAXGPT_TIME is the limit of a link asked for
@@ -91,8 +96,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 ME="${USER:-$(id -un)}"
+# The first part of every job name. A link finds the waiting links of its own kind by name, and --wake
+# wakes by name, so a second run on the same account (a side run, a test) is given a name of its own.
+NAME="${MAXGPT_NAME:-maxgpt-ultra}"
+case "$NAME" in ''|*[!A-Za-z0-9_-]*) echo "MAXGPT_NAME must be letters, digits, - and _ only, not '$NAME'"; exit 2;; esac
 if [ -n "$WAKE" ]; then
-    for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk '$2 ~ /^maxgpt-ultra-[gp][0-9]+(n[0-9]+)?(-[0-9]+m)?$/ {print $1}'); do
+    for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk -v p="$NAME" '$2 ~ ("^" p "-[gp][0-9]+(n[0-9]+)?(-[0-9]+m)?$") {print $1}'); do
         if [ -n "$DRY" ]; then echo "would run: scontrol update JobId=$id StartTime=now"; continue; fi
         scontrol update JobId="$id" StartTime=now && echo "link $id may start as soon as it can"
     done
@@ -178,7 +187,7 @@ for spec in "$@"; do
     split_spec "$spec"
     t="${t:-${MAXGPT_TIME:-$TWO_DAYS}}"
     secs="$(to_seconds "$t")"
-    name="maxgpt-ultra-$LETTER$g"; [ "$nn" -gt 1 ] && name="${name}n$nn"
+    name="$NAME-$LETTER$g"; [ "$nn" -gt 1 ] && name="${name}n$nn"
     [ "$secs" -eq "$TWO_DAYS_S" ] || name="$name-$((secs / 60))m"
     # The job is told to stop this long before its limit: time for the step in hand and the last
     # checkpoint. A tenth of the limit, between 5 and 15 minutes.

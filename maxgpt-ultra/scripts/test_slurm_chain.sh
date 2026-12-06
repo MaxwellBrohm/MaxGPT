@@ -1296,5 +1296,42 @@ rm -f "$T/sc.log"; mkdir -p "$T/bin33"; cp "$T/bin/squeue.wake" "$T/bin33/squeue
 PATH="$T/bin33:$T/bin:$PATH" SC_LOG="$T/sc.log" bash "$QR" --wake > /dev/null 2>&1
 [ "$(grep -c . "$T/sc.log" 2>/dev/null)" = 2 ] && grep -q "JobId=4001 " "$T/sc.log" && grep -q "JobId=4002 " "$T/sc.log" || fail "nodes wake: the links over several nodes are woken too: $(cat "$T/sc.log" 2>&1)"
 
+echo "[36] MAXGPT_NAME: a second run's links carry its name, see only their own kind waiting, and wake only their own"
+rm -f "$T/sb.log" "$T/sb.log.env" "$T"/sq5/name_*
+printf 'n1 gpu:pvc:8\nn2 gpu:pvc:4\nn3 gpu:pvc:4(S:0)\nn4 gpu:pvc:2\nn5 gpu:pvc:2\n' > "$T/sq5/sinfo"
+mkdir -p "$T/bin36" "$T/bin36w"
+printf '#!/bin/bash\necho "name=${MAXGPT_NAME:-unset} run=${MAXGPT_RUN:-unset} $* " >> "$SB_LOG"\necho "9002;aces"\n' > "$T/bin36/sbatch"; chmod +x "$T/bin36/sbatch"
+qn() { PATH="$T/bin36:$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 "$@"; }
+out="$(qn env MAXGPT_NAME=side20 MAXGPT_RUN=runs/demo20 bash "$QR" --pvc -A acct9 4 1@0:55:00 4n2)"; rc=$?
+[ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 3 ] || fail "name: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
+grep -q "^name=side20 run=runs/demo20 .* -J side20-p4 " "$T/sb.log" && grep -q -- " -J side20-p1-55m " "$T/sb.log" && grep -q -- " -J side20-p4n2 " "$T/sb.log" \
+    || fail "name: every link is called after its run and is handed the name and the run folder: $(cat "$T/sb.log")"
+grep -q "maxgpt-ultra" "$T/sb.log" && fail "name: no link of a named run may carry the first run's name: $(cat "$T/sb.log")"
+echo "$out" | grep -q "(side20-p4, limit 2-00:00:00" || fail "name: the line that reports the job must give its name: $out"
+rm -f "$T/sb.log"; echo 801 > "$T/sq5/name_maxgpt-ultra-p4"      # the first run's waiting link is not this run's
+out="$(qn env MAXGPT_NAME=side20 MAXGPT_IF_NONE=1 bash "$QR" --pvc -A acct9 4)"
+[ "$(wc -l < "$T/sb.log" 2>/dev/null | tr -d ' ')" = 1 ] && grep -q -- " -J side20-p4 " "$T/sb.log" || fail "name: another run's waiting link must not stop this run's: $out $(cat "$T/sb.log" 2>&1)"
+rm -f "$T/sb.log"; echo 802 > "$T/sq5/name_side20-p4"            # its own waiting link is
+out="$(qn env MAXGPT_NAME=side20 MAXGPT_IF_NONE=1 bash "$QR" --pvc -A acct9 4)"
+[ ! -e "$T/sb.log" ] && echo "$out" | grep -q "already waiting (job 802)" || fail "name: the run's own waiting link must be found: $out $(cat "$T/sb.log" 2>&1)"
+rm -f "$T/sb.log" "$T/sq5/name_maxgpt-ultra-p4"                  # and the first run is not held up by the named run's link
+out="$(qn env MAXGPT_IF_NONE=1 bash "$QR" --pvc -A acct9 4)"
+[ "$(wc -l < "$T/sb.log" 2>/dev/null | tr -d ' ')" = 1 ] && grep -q "^name=unset .* -J maxgpt-ultra-p4 " "$T/sb.log" || fail "name: the first run must not see the named run's link as its own: $out $(cat "$T/sb.log" 2>&1)"
+rm -f "$T/sb.log" "$T/sq5/name_side20-p4"
+printf '#!/bin/bash\necho "5001 maxgpt-ultra-p8"; echo "5002 side20-p4"; echo "5003 side20-p4n2-55m"; echo "5004 side20x-p4"; echo "5005 xside20-p4"; echo "5006 side20-q4"\n' > "$T/bin36w/squeue"; chmod +x "$T/bin36w/squeue"
+rm -f "$T/sc.log"
+PATH="$T/bin36w:$T/bin:$PATH" SC_LOG="$T/sc.log" MAXGPT_NAME=side20 bash "$QR" --wake > /dev/null 2>&1
+[ "$(grep -c . "$T/sc.log" 2>/dev/null)" = 2 ] && grep -q "JobId=5002 " "$T/sc.log" && grep -q "JobId=5003 " "$T/sc.log" || fail "name wake: a named run wakes its own links and no others: $(cat "$T/sc.log" 2>&1)"
+rm -f "$T/sc.log"
+PATH="$T/bin36w:$T/bin:$PATH" SC_LOG="$T/sc.log" bash "$QR" --wake > /dev/null 2>&1
+[ "$(grep -c . "$T/sc.log" 2>/dev/null)" = 1 ] && grep -q "JobId=5001 " "$T/sc.log" || fail "name wake: the first run wakes its own links and no others: $(cat "$T/sc.log" 2>&1)"
+for bad in "a b" "a.b" "x*" "a/b"; do
+    rm -f "$T/sb.log" "$T/sc.log"
+    out="$(qn env MAXGPT_NAME="$bad" bash "$QR" --pvc -A acct9 4 2>&1)"; rc=$?
+    [ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "MAXGPT_NAME must be" || fail "name: '$bad' must be refused before anything is submitted: rc=$rc $out"
+    PATH="$T/bin36w:$T/bin:$PATH" SC_LOG="$T/sc.log" MAXGPT_NAME="$bad" bash "$QR" --wake > /dev/null 2>&1; rc=$?
+    [ $rc -eq 2 ] && [ ! -e "$T/sc.log" ] || fail "name: '$bad' must wake nothing: rc=$rc $(cat "$T/sc.log" 2>&1)"
+done
+
 rm -rf "$T"
 echo "ALL CHECKS PASSED"
