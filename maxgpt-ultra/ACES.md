@@ -373,6 +373,7 @@ three evaluations, and benchmark average:
 |---|---|---|
 | `base` (3e-4), seed 0 | 2.7923 | 0.4124 |
 | `base` (3e-4), seed 1 | 2.7898 | 0.4066 |
+| `base` (3e-4), seed 2 (finished 6 Dec) | 2.7921 | 0.4050 |
 | `lr_1e-3` | 2.7335 | 0.4112 |
 | `lr_2e-3` | 2.7241 | 0.4184 |
 
@@ -385,6 +386,16 @@ written (two seeds, not three), made because waiting had become open-ended. The 
 queued at low priority and are reported when they finish; they ran at 3e-4, so a win there would
 not have been stacked on 1e-3 untested in any case. The fine-tuning rates in 5.5 were written for
 a 3e-4 peak and should be scaled with the new one.
+
+**The third seed, 6 Dec 2026.** The third baseline seed finished on 6 Dec at 22:35 CST, as eight
+one-card jobs of 55 minutes on an H100 over 28 hours (field notes, section 5). `proxy_verdict.py`
+over the three seeds: baseline mean 2.7914 with a seed noise of 0.0013; `lr_1e-3` gains 0.0579 and
+`lr_2e-3` gains 0.0673, both far more than two noise floors (0.0027), and neither loses on the
+benchmark average (baseline 0.4080). `lr_2e-3` beats `lr_1e-3` by 0.0094, so the table above sets
+`lr: 1.0e-3`, `weight_decay: 0.03`: the rule as written, on three seeds, picks the settings the run
+has trained on since 4 Dec. The departure cost nothing. Both verdicts are kept on the cluster
+(`runs/proxy/verdict_2026-12-02.json`, `runs/proxy/verdict_2026-12-06.json`). The six other arms
+are still held in the queue.
 
 **5.4 The main run**, queued as links of several sizes and lengths at once, with a pause step:
 

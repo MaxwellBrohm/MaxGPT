@@ -161,6 +161,12 @@ tight days. The openings that 55-minute jobs of those accounts got in the 52 hou
 would have carried one job of ours at a time through about a fifth of that time, had it been
 ahead of them in line. None of it was used, because every job we had queued was long.
 
+**Measured later (5 and 6 Dec).** One small test run of ours was finished that way: eight one-card
+jobs of 55 minutes, chained under a job name of their own (`afterany` with `singleton`, each job
+resuming the run from its checkpoint). They started at 18:34 on 5 Dec and at 03:55, 05:19, 09:21,
+11:07, 13:21, 16:19 and 22:17 on 6 Dec, so the wait between one job's end and the next start was
+0.6 to 8.6 hours (middle value 2.2 hours). Six hours of training took 28 hours on the clock.
+
 **Why.** The backfill scheduler plans one day ahead (`bf_window` is the default) while jobs may
 run two, so a long multi-card job gets a reserved start only at the very top of the queue.
 Otherwise each card that frees up goes to one of the couple of hundred one-card jobs waiting.
