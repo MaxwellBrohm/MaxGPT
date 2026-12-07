@@ -560,6 +560,22 @@ it runs beside the main run and gives a true 20B-token model. Fine-tuning values
 constant-rate stretch wants a rate near the pretraining peak and a long decay; a decayed base wants
 about a third of the peak (arXiv 2603.16127, 2502.02737). Two epochs. These are starting points.
 
+On the Intel cards the 15B branch was started like this (6 Dec, with `A` the account):
+
+```bash
+# 1. The copy, as a CPU job of 2 minutes (the checkpoint is 9 GB). The cpu partition refuses a job that
+#    does not say --nodes or --ntasks. The job script: cd to the repository, source slurm/env.sh, then
+python scripts/branch_run.py --from runs/pretrain/checkpoints/milestone_00014304.pt --to runs/demo20 --config configs/ultra_pvc_demo20.yaml
+# 2. Its links: job names, config and compile cache of its own, and off the two nodes of four linked cards,
+#    which the main run may want. MAXGPT_EXCLUDE here is the list in slurm/env.sh plus those two.
+MAXGPT_NAME=maxgpt-demo20 MAXGPT_RUN=runs/demo20 MAXGPT_PVC_CONFIG=configs/ultra_pvc_demo20.yaml \
+MAXGPT_SIDE_CACHE=<project space>/cache/inductor-side MAXGPT_EXCLUDE_ALSO=ac081,ac085 \
+MAXGPT_EXCLUDE=<the list>,ac081,ac085 bash slurm/aces/queue_run.sh --no-pause --pvc -A $A 4
+```
+
+`slurm/env.sh` reads the last two openings (`slurm/aces/env.example.sh`): a link hands them on to its
+successors with the rest of its environment, and the main run never sets them.
+
 **5.6 Pick, and bring it home.** Score each candidate with `scripts/eval_suite.py`, read the same
 ten prompts on each, keep the better. Export weights only (4.4 GB) and copy it to the Mac:
 

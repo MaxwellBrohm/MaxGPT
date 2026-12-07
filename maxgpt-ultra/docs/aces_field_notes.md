@@ -369,6 +369,7 @@ One H100 PCIe, PyTorch 2.15, bf16, `torch.compile`, sequence length 2,048:
 | The node with the lost card was added to the waiting jobs with `scontrol update ... ExcNodeList`. Two of them started that afternoon, saw the run in better hands and queued themselves again from their own environment, which did not have it. | none (seen 45 minutes later, before a job landed there) | A setting that must outlive a job goes in the file every job reads at its start (`slurm/env.sh`). What is written into one job dies with that job. After changing a waiting job, look at the next job it queues. |
 | Every test on four Intel cards had landed on the same node, and the notes said "the four-card nodes exchange directly". The cluster has four-card nodes with linked cards and four-card nodes without, named in each node's Slurm features, which nobody had read. A two-node test asked for "two four-card nodes", got one of each, and its process group died while forming. A faster exchange setting had by then been proven on three nodes and switched on for every kind. | one two-node test; the next one had to wait for two matching nodes to be free | Read what the scheduler knows about a node (`sinfo -o "%N %G %f"`) before calling two nodes the same, and write the node's name beside every measurement. What must be right on every node is checked by every job on its own node. |
 | The scratch folder reached its limit on the number of files (not bytes: 3% of the space was used). The Intel compile cache had grown to 93,000 files over two days of tests, and nobody had looked at the second column of `showquota`. The first job that needed new kernels, a chat fine-tuning rehearsal whose settings asked for the autotuned compile, failed at its first step on both of its attempts, and the long run's next job would have started from a cache that could not take one more file. | two rehearsal jobs (about 180 SU); found 25 hours before the long run's next start | Look at file counts as well as bytes (`showquota`). Caches that grow go where the file limit is high, and tests get a cache of their own. A fine-tuning run compiles the way its pretraining config says (`compile_modes`), so the autotuned mode is not tried on hardware it was never meant for. |
+| A link asked whether a node of its size exists with `echo "$nodes" \| grep -q ...` in a script under `set -o pipefail`. `grep -q` leaves at its first match; bash writes the list a line at a time, the next line met a closed pipe, the `echo` died of it, and pipefail turned a found node into "no node with exactly 4 Intel cards is listed". The link trained, and queued no successor. On the Mac it had failed a test about 3 runs in 100; on the cluster it showed once (6 Dec, the first job of a side run, whose size matches the first line of the list, so 29 lines were still to be written). | none: the job's log said "queue one by hand" and one was queued 11 minutes later | Under pipefail, never take a yes or no from `... \| grep -q`: count with `grep -c`, or give grep the text without a pipe. A test that fails once and passes on the rerun is a finding, not noise. |
 
 ## 9. What can be copied from this repository
 
@@ -704,6 +705,29 @@ links were never touched.
   card hangs the same way. A link of 4 + 4 therefore needs both of these two nodes whole at once.
 - Not tried: four nodes of two linked cards, a group over nodes for longer than half an hour,
   and chat tuning over nodes.
+
+**A second run beside the main one, and the trainer on an older four-card node (6 Dec, from
+20:00 CST).** The 20B comparison model is a copy of the main run's 15B checkpoint with a decay
+of its own (`configs/ultra_pvc_demo20.yaml`), trained in its own folder while the main run goes on.
+
+- The copy is a CPU job: `scripts/branch_run.py` took 2 min 15 s for the 9.2 GB checkpoint
+  (hash, copy, hash of the copy) and leaves the source read-only with its hash beside it. The
+  `cpu` partition refuses a job that names neither `--nodes` nor `--ntasks`.
+- A side run needs four things of its own, all given in front of `queue_run.sh` and handed on by
+  each link: job names (`MAXGPT_NAME`), the run folder (`MAXGPT_RUN`), a compile cache
+  (`MAXGPT_SIDE_CACHE`, read by `slurm/env.sh`; the main cache sits in a folder near its file
+  limit) and the nodes to stay off (`MAXGPT_EXCLUDE_ALSO`, also read there: a list given only as
+  `MAXGPT_EXCLUDE` is replaced by the settings file at the next link).
+- **`gen4_fabric` nodes of four cards run the trainer, at 86% of the speed of the newer ones.** The
+  link landed on ac013 within seconds (three such nodes were idle while all four `no_xelink`
+  four-card nodes were busy). The start-up proof passed (the gradient as one piece, right in
+  every value on all four processes; the exchange took 7.8 s). Five readings of ten steps each:
+  31,600 to 33,300 tokens per second, against 37,700 on ac039 (`no_xelink`) and 45,200 on linked
+  cards. A cold compile cache cost the first steps about three minutes.
+- Its first job could not queue its successor: the false "no node with exactly 4 Intel cards"
+  of section 8. One was queued by hand with the job's own command and begin time
+  (`MAXGPT_BEGIN=now+6hours MAXGPT_IF_NONE=1` in front of the same line). The fix reached the
+  cluster's copy of the scripts 15 minutes later.
 
 **Is the exchange exact? On one node, yes, value for value** (`scripts/exchange_check.py`, 4 Dec,
 15:11 to 15:21 CST). Every process fills its buffer with whole numbers that depend on the
