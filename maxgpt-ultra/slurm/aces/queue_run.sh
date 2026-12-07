@@ -30,6 +30,12 @@
 # on two nodes did 46,600 tokens per second, twice two cards on one node (5 Dec 2026), and 4 + 4 did
 # 87,400 against 66,000 for eight cards on one node without a link (6 Dec 2026).
 #
+# MAXGPT_PVC_FEATURE=<Slurm feature> puts a link over several nodes on nodes of that kind instead of
+# the linked ones (no_xelink: cards without a link, which then meet over the network only). Such a
+# link is named maxgpt-ultra-p<GPUs>u<nodes>, keeps its notes under u<nodes>p, so it and a link over
+# linked nodes are two kinds, and has to be told what one of its cards is worth (MAXGPT_PVC_WEIGHT):
+# nothing about such nodes is measured in this file.
+#
 # The worth is what the links count with when they decide who trains (MAXGPT_GPU_WEIGHT in
 # slurm/pretrain_chain.sbatch); MAXGPT_PVC_WEIGHT overrides it for every size. A link of eight
 # cards gets two cores per card: next to the thread that feeds the card runs oneCCL's worker
@@ -102,7 +108,7 @@ ME="${USER:-$(id -un)}"
 NAME="${MAXGPT_NAME:-maxgpt-ultra}"
 case "$NAME" in ''|*[!A-Za-z0-9_-]*) echo "MAXGPT_NAME must be letters, digits, - and _ only, not '$NAME'"; exit 2;; esac
 if [ -n "$WAKE" ]; then
-    for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk -v p="$NAME" '$2 ~ ("^" p "-[gp][0-9]+(n[0-9]+)?(-[0-9]+m)?$") {print $1}'); do
+    for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk -v p="$NAME" '$2 ~ ("^" p "-[gp][0-9]+([nu][0-9]+)?(-[0-9]+m)?$") {print $1}'); do
         if [ -n "$DRY" ]; then echo "would run: scontrol update JobId=$id StartTime=now"; continue; fi
         scontrol update JobId="$id" StartTime=now && echo "link $id may start as soon as it can"
     done
@@ -180,6 +186,13 @@ if [ -n "$PVC" ]; then
         [ -z "${!v:-}" ] || is_count "${!v}" || { echo "$v must be a whole number above 0, not '${!v}'"; exit 2; }
     done
 fi
+# Another kind of node for the links over several nodes (see the top of this file).
+FEATURE="${MAXGPT_PVC_FEATURE:-}"; NK=n
+if [ -n "$FEATURE" ]; then
+    case "$FEATURE" in *[!A-Za-z0-9_]*) echo "MAXGPT_PVC_FEATURE must be one Slurm feature (no_xelink), not '$FEATURE'"; exit 2;; esac
+    [ -n "${MAXGPT_PVC_WEIGHT:-}" ] || { echo "MAXGPT_PVC_FEATURE needs MAXGPT_PVC_WEIGHT beside it: what a card is worth on such nodes is not known here"; exit 2; }
+    NK=u
+fi
 if [ -z "$NOPAUSE" ] && [ -z "${MAXGPT_PAUSE_AT_STEP:-}" ]; then
     echo "say where the run stops: put MAXGPT_PAUSE_AT_STEP=<step> in front (19072 is 20B tokens), or pass --no-pause to let it run to its end"
     exit 2
@@ -191,7 +204,7 @@ for spec in "$@"; do
     split_spec "$spec"
     t="${t:-${MAXGPT_TIME:-$TWO_DAYS}}"
     secs="$(to_seconds "$t")"
-    name="$NAME-$LETTER$g"; [ "$nn" -gt 1 ] && name="${name}n$nn"
+    name="$NAME-$LETTER$g"; [ "$nn" -gt 1 ] && name="${name}$NK$nn"
     [ "$secs" -eq "$TWO_DAYS_S" ] || name="$name-$((secs / 60))m"
     # The job is told to stop this long before its limit: time for the step in hand and the last
     # checkpoint. A tenth of the limit, between 5 and 15 minutes.
@@ -211,8 +224,8 @@ for spec in "$@"; do
     cores="$CORES"; card=(); where=()
     if [ -n "$PVC" ] && [ "$nn" -gt 1 ]; then     # one group over nn nodes with pn linked cards each
         cores="${MAXGPT_PVC_CORES_PER_GPU:-2}"
-        card=(MAXGPT_CONFIG="${MAXGPT_PVC_NODES_CONFIG:-configs/ultra_pvc_nodes.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-$(pvc_nodes_weight "$g" "$nn")}" MAXGPT_CARD_TAG="n${nn}p")
-        where=(--nodes="$nn" --ntasks-per-node=1 --constraint="xelink$pn")
+        card=(MAXGPT_CONFIG="${MAXGPT_PVC_NODES_CONFIG:-configs/ultra_pvc_nodes.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-$(pvc_nodes_weight "$g" "$nn")}" MAXGPT_CARD_TAG="$NK${nn}p")
+        where=(--nodes="$nn" --ntasks-per-node=1 --constraint="${FEATURE:-xelink$pn}")
     elif [ -n "$PVC" ]; then
         cores="${MAXGPT_PVC_CORES_PER_GPU:-$(pvc_cores "$g")}"
         card=(MAXGPT_CONFIG="${MAXGPT_PVC_CONFIG:-configs/ultra_pvc.yaml}" MAXGPT_GPU_WEIGHT="${MAXGPT_PVC_WEIGHT:-$(pvc_weight "$g")}" MAXGPT_CARD_TAG=p)

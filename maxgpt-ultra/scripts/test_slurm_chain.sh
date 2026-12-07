@@ -1303,13 +1303,28 @@ grep -q "card=n2p/28/configs/ultra_pvc_nodes.yaml " "$T/sb.log.env" || fail "nod
 rm -f "$T/sb.log" "$T/sb.log.env"                  # the worth set by hand holds for every layout
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_WEIGHT=31 bash "$QR" --no-pause --pvc -A acct9 8n2 4n2 8n4)"
 [ "$(grep -c "p/31/configs/ultra_pvc_nodes.yaml " "$T/sb.log.env")" = 3 ] || fail "nodes: MAXGPT_PVC_WEIGHT is the worth of a card whatever the layout: $(cat "$T/sb.log.env")"
+rm -f "$T/sb.log" "$T/sb.log.env"                  # another kind of node (cards without a link): its own name, letters and feature, and the worth has to be said
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_FEATURE=no_xelink MAXGPT_PVC_WEIGHT=21 bash "$QR" --no-pause --pvc -A acct9 8n2 4)"; rc=$?
+[ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 2 ] || fail "nodes of another kind: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
+sbhas "8|unset| --parsable -A acct9 -J maxgpt-ultra-p8u2 -p pvc --nodes=2 --ntasks-per-node=1 --constraint=no_xelink --gres=gpu:pvc:4 --cpus-per-task=8 --mem=128G -t 2-00:00:00 --signal=B:USR1@900 --exclude=n1,n4,n5 slurm/aces/pretrain.sbatch "
+sbhas "4|unset| --parsable -A acct9 -J maxgpt-ultra-p4 -p pvc --gres=gpu:pvc:4 "
+grep -q "card=u2p/21/configs/ultra_pvc_nodes.yaml " "$T/sb.log.env" || fail "nodes of another kind: the link's letters are u2p and its worth the one given: $(cat "$T/sb.log.env")"
+grep -q "card=p/21/configs/ultra_pvc.yaml " "$T/sb.log.env" || fail "nodes of another kind: a link on one node keeps its letter: $(cat "$T/sb.log.env")"
+for badf in "no_xelink|gen4" "a b" "x,y"; do
+    rm -f "$T/sb.log"
+    out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_FEATURE="$badf" MAXGPT_PVC_WEIGHT=21 bash "$QR" --no-pause --pvc -A acct9 8n2 2>&1)"; rc=$?
+    [ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -c "must be one Slurm feature" | grep -x 1 > /dev/null || fail "nodes of another kind: the feature '$badf' must be refused: rc=$rc $out"
+done
+rm -f "$T/sb.log"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PVC_FEATURE=no_xelink bash "$QR" --no-pause --pvc -A acct9 8n2 2>&1)"; rc=$?
+[ $rc -eq 2 ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -c "needs MAXGPT_PVC_WEIGHT" | grep -x 1 > /dev/null || fail "nodes of another kind: without a worth nothing is queued: rc=$rc $out"
 rm -f "$T/sb.log"; printf 'n1 gpu:pvc:8\nn4 gpu:pvc:2\n' > "$T/sq5/sinfo"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 8n2)"; rc=$?
 [ $rc -eq 1 ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "no node with exactly 4 Intel cards" || fail "nodes: without four-card nodes no 8n2 link: rc=$rc $out"
-printf '#!/bin/bash\necho "4001 maxgpt-ultra-p8n2"; echo "4002 maxgpt-ultra-p8n4-55m"; echo "4003 maxgpt-ultra-p8nx"\n' > "$T/bin/squeue.wake"
+printf '#!/bin/bash\necho "4001 maxgpt-ultra-p8n2"; echo "4002 maxgpt-ultra-p8n4-55m"; echo "4003 maxgpt-ultra-p8nx"; echo "4004 maxgpt-ultra-p8u2"; echo "4005 maxgpt-ultra-p8v2"\n' > "$T/bin/squeue.wake"
 rm -f "$T/sc.log"; mkdir -p "$T/bin33"; cp "$T/bin/squeue.wake" "$T/bin33/squeue"; chmod +x "$T/bin33/squeue"
 PATH="$T/bin33:$T/bin:$PATH" SC_LOG="$T/sc.log" bash "$QR" --wake > /dev/null 2>&1
-[ "$(grep -c . "$T/sc.log" 2>/dev/null)" = 2 ] && grep -q "JobId=4001 " "$T/sc.log" && grep -q "JobId=4002 " "$T/sc.log" || fail "nodes wake: the links over several nodes are woken too: $(cat "$T/sc.log" 2>&1)"
+[ "$(grep -c . "$T/sc.log" 2>/dev/null)" = 3 ] && grep -q "JobId=4001 " "$T/sc.log" && grep -q "JobId=4002 " "$T/sc.log" && grep -q "JobId=4004 " "$T/sc.log" || fail "nodes wake: the links over several nodes are woken too, of either kind: $(cat "$T/sc.log" 2>&1)"
 
 echo "[36] MAXGPT_NAME: a second run's links carry its name, see only their own kind waiting, and wake only their own"
 rm -f "$T/sb.log" "$T/sb.log.env" "$T"/sq5/name_*
