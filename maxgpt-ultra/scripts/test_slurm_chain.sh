@@ -1181,6 +1181,12 @@ out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_ST
 [ $rc -eq 1 ] && [ ! -e "$T/sb.log" ] || fail "pvc: without a node list a link of several cards must not be queued: rc=$rc $out"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 1)"; rc=$?
 [ $rc -eq 0 ] && grep -q -- "-J maxgpt-ultra-p1 -p pvc --gres=gpu:pvc:1 " "$T/sb.log" && ! grep -q -- "--exclude" "$T/sb.log" || fail "pvc: a one-card link needs no node list: rc=$rc $out"
+# a node list longer than a pipe holds: a node of that size is found all the same. The answer must not depend on how fast
+# the list is written: asked as `echo "$nodes" | grep -q`, grep left at its first match, the echo behind it was cut off,
+# and under pipefail that read as "no such node" (now and then with a short list on a busy machine, every time with this one)
+rm -f "$T/sb.log" "$T/sb.log.env"; { printf 'n1 gpu:pvc:8(S:0)\nn4 gpu:pvc:2\n'; seq -f 'm%g gpu:pvc:4' 1 20000; } > "$T/sq5/sinfo"
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 bash "$QR" --pvc -A acct9 4 2>&1)"; rc=$?
+[ $rc -eq 0 ] && grep -q -- "--signal=B:USR1@900 --exclude=n1,n4 slurm/aces/pretrain.sbatch " "$T/sb.log" || fail "pvc: a long node list must be read like a short one: rc=$rc $(echo "$out" | cut -c1-200)"
 # nodes named in MAXGPT_EXCLUDE are kept off every link, beside the ones a link of several Intel cards avoids anyway, and the successors are told
 rm -f "$T/sb.log" "$T/sb.log.env"; printf 'n1 gpu:pvc:8(S:0)\nn2 gpu:pvc:4\nn3 gpu:pvc:4(S:0-1)\nn4 gpu:pvc:2\n' > "$T/sq5/sinfo"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq5" SB_LOG="$T/sb.log" MAXGPT_PAUSE_AT_STEP=19072 MAXGPT_EXCLUDE=n3,nx bash "$QR" --pvc -A acct9 4 1)"; rc=$?

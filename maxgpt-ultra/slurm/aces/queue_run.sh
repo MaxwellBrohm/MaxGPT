@@ -222,7 +222,10 @@ for spec in "$@"; do
     off="$EXCLUDE"
     if [ -n "$PVC" ] && [ "$pn" -gt 1 ]; then     # only nodes with exactly pn Intel cards (see the top of this file)
         nodes="$(sinfo -p pvc -h -N -o "%N %G" 2>/dev/null | sort -u)"
-        if ! echo "$nodes" | grep -q "gpu:pvc:$pn\([^0-9]\|\$\)"; then
+        # Counted from what grep prints, not taken from the pipeline's exit status: as `echo "$nodes" | grep -q`,
+        # grep left at its first match, the echo still writing behind it was cut off (SIGPIPE), and under
+        # pipefail that read as "no such node" (now and then on a busy Mac, 6 Dec 2026).
+        if [ "$(echo "$nodes" | grep -c "gpu:pvc:$pn\([^0-9]\|\$\)")" = 0 ]; then
             echo "no node with exactly $pn Intel cards is listed by sinfo: not queueing a $g-card link (a job that shares its node's cards cannot start its trainer)"
             exit 1
         fi
