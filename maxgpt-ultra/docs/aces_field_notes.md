@@ -735,6 +735,20 @@ of its own (`configs/ultra_pvc_demo20.yaml`), trained in its own folder while th
   (`MAXGPT_BEGIN=now+6hours MAXGPT_IF_NONE=1` in front of the same line). The fix reached the
   cluster's copy of the scripts 15 minutes later.
 
+**Eight cards over two nodes WITHOUT a link train as fast as eight on one node (7 Dec, 00:35 to
+00:55 CST).** A trial of 60 steps from step 0 on ac034 and ac102 (`no_xelink`, four cards each;
+`MAXGPT_PVC_FEATURE=no_xelink MAXGPT_PVC_WEIGHT=21` in front of `queue_run.sh ... 8n2`, 512 MB
+pieces): the start-up proof was right in every value on all 8 processes (the exchange took 4.26 s,
+against at once on linked cards), the losses at steps 10 to 60 matched the main run's own first
+steps to the fourth decimal (10.8892 against 10.8893, then 7.0339 on both), and four readings of
+ten steps each gave 67,100 to 69,200 tokens per second (65,500 on one eight-card node, 87,100 to
+87,800 on two linked nodes). So a card on such a pair is worth 20, like a card of an eight-card
+node, and any two free four-card `no_xelink` nodes are one more place for an eight-card job. The
+test was 19 minutes long: nothing is known yet about days on end. What the 20-card limit of one
+user means for it: a run that renews itself needs 8 cards for its successor while it still holds
+8, so a second eight-card job of ours blocks that successor (the scheduler then no longer plans
+it onto a node, and the node it was waiting for is open to others).
+
 **Is the exchange exact? On one node, yes, value for value** (`scripts/exchange_check.py`, 4 Dec,
 15:11 to 15:21 CST). Every process fills its buffer with whole numbers that depend on the
 position and on the process, the buffers are all-reduced, and every value of the result is

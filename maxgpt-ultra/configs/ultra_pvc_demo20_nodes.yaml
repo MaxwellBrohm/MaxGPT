@@ -1,0 +1,8 @@
+# The 20B side run (ultra_pvc_demo20.yaml) on Intel cards spread over several nodes. As with
+# ultra_pvc_nodes.yaml for the main run, only the size of the pieces in which the gradient goes to the
+# other cards differs: 512 MB across nodes. Measured on 4 + 4 cards of two nodes without a link
+# (no_xelink), 7 Dec 2026: 67,100 to 69,200 tokens per second, the same losses as the main run's
+# first steps. Give it to a link with MAXGPT_PVC_NODES_CONFIG (slurm/aces/queue_run.sh).
+extends: ultra_pvc_demo20.yaml
+train:
+  ddp_bucket_mb: 512

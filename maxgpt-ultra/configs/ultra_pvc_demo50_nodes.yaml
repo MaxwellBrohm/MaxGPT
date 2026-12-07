@@ -1,0 +1,6 @@
+# The 50B side run (ultra_pvc_demo50.yaml) on Intel cards spread over several nodes: only the size of
+# the pieces in which the gradient goes to the other cards differs (512 MB across nodes, as in
+# ultra_pvc_nodes.yaml). Give it to a link with MAXGPT_PVC_NODES_CONFIG (slurm/aces/queue_run.sh).
+extends: ultra_pvc_demo50.yaml
+train:
+  ddp_bucket_mb: 512

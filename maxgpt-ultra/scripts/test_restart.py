@@ -660,6 +660,18 @@ def main() -> None:
         assert s17["decay_shape"] == "linear" and c17["train"].get("weights_archive") is False and float(c17["train"]["milestone_tokens"]) == 0
     print("  15B, 20B and 45B: each config's decay begins on the checkpoint it is meant for, with the main run's model and tokens per step ✓")
 
+    print("\n[18] a config for cards over several nodes is its one-node config with the gradient in pieces of 512 MB, and nothing else")
+    for nodes18, one18 in (("ultra_pvc_nodes.yaml", "ultra_pvc.yaml"), ("ultra_pvc_demo20_nodes.yaml", "ultra_pvc_demo20.yaml"),
+                           ("ultra_pvc_demo50_nodes.yaml", "ultra_pvc_demo50.yaml")):
+        n18, o18 = real17(nodes18), real17(one18)
+        assert o18["train"]["ddp_bucket_mb"] == "whole" and n18["train"]["ddp_bucket_mb"] == 512, \
+            f"{nodes18}: one piece of 4 GiB or more came back wrong across nodes, so the pieces are 512 MB there: {n18['train']['ddp_bucket_mb']!r}"
+        n18["train"]["ddp_bucket_mb"] = o18["train"]["ddp_bucket_mb"]
+        assert n18 == o18, f"{nodes18} must train exactly what {one18} trains: " \
+            + str(sorted(k for k in set(n18["train"]) | set(o18["train"]) if n18["train"].get(k) != o18["train"].get(k)) or
+                  sorted(k for k in set(n18) | set(o18) if n18.get(k) != o18.get(k)))
+    print("  the main run and both side runs: the same schedule, model and name across nodes as on one ✓")
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)
