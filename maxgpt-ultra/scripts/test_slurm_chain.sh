@@ -1228,6 +1228,11 @@ got="$(settings SLURM_JOB_PARTITION=gpu SLURM_JOB_ID=5 "MAXGPT_PREFLIGHT=python 
 # what the submitter chose on purpose is kept: a config, and the cores per card
 got="$(settings SLURM_JOB_PARTITION=pvc MAXGPT_CONFIG=configs/mine.yaml MAXGPT_CORES_PER_GPU=3)"
 [ "$got" = "xpu|python scripts/gpu_preflight.py --min-free-gb 40|maxgpt-inductor-cache-xpu|configs/mine.yaml|3" ] || fail "settings with choices of the submitter's own: '$got'"
+# a side run names a compile cache of its own (so it never writes into the one the main run reads) and keeps it whatever it inherits; the kind of card is still added
+got="$(settings SLURM_JOB_PARTITION=pvc SLURM_JOB_ID=5 "MAXGPT_SIDE_CACHE=$T/scr/side" "TORCHINDUCTOR_CACHE_DIR=$T/scr/maxgpt-inductor-cache-xpu")"
+[ "$got" = "xpu|python scripts/gpu_preflight.py --min-free-gb 40|side-xpu|configs/ultra_pvc.yaml|1" ] || fail "settings of a side run on Intel cards: '$got'"
+got="$(settings SLURM_JOB_PARTITION=gpu SLURM_JOB_ID=5 "MAXGPT_SIDE_CACHE=$T/scr/side")"
+[ "$got" = "h100|python scripts/gpu_preflight.py --min-free-gb 60|side|configs/ultra_h100.yaml|1" ] || fail "settings of a side run on H100s: '$got'"
 grep -q "^load GCCcore" "$T/modules.log" && [ "$(head -n 1 "$T/modules.log")" = purge ] || fail "settings: the modules must be loaded after a purge: $(cat "$T/modules.log")"
 
 echo "[34] a job over several nodes: all its cards count, every node is checked, one group is launched over all of them"

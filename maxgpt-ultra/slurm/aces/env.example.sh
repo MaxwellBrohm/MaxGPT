@@ -50,7 +50,9 @@ export PYTHONUNBUFFERED=1
 # 15 to 25 minutes tuning them again. On scratch (Lustre, mounted with flock) every job and rank shares one cache,
 # one per kind of card. This and the check below are set from the kind of card and from nothing else: a job
 # inherits the environment of the shell or the job that submitted it, and that one may be of the other kind.
-export TORCHINDUCTOR_CACHE_DIR="$SCRATCH/maxgpt-inductor-cache${MAXGPT_INTEL:+-xpu}"
+# A side run, a test or chat tuning names a folder of its own (MAXGPT_SIDE_CACHE=<folder>, handed on to its
+# successors), so that it never writes into the cache the main run reads. The kind of card is still added here.
+export TORCHINDUCTOR_CACHE_DIR="${MAXGPT_SIDE_CACHE:-$SCRATCH/maxgpt-inductor-cache}${MAXGPT_INTEL:+-xpu}"
 # Before a job asks a working trainer to hand a run over (slurm/pretrain_chain.sbatch): every card of the job
 # must answer and be empty, and a job with several cards first runs the trainer for two steps in a folder of its
 # own, unless a job of its size has trained that run before.
@@ -71,5 +73,7 @@ export MAXGPT_CORES_PER_GPU="${MAXGPT_CORES_PER_GPU:-1}"
 # here is avoided by every link queued from then on, whatever was exported when the first one was submitted.
 # Use real node names (sbatch refuses a submission over one name it does not know). Jobs that are already
 # waiting keep the list they were queued with: scontrol update JobId=<id> ExcNodeList=<its list>,<node>.
-# export MAXGPT_EXCLUDE="ac089,ac024"         # EDIT: no line at first; the nodes found faulty, as they are found
+# MAXGPT_EXCLUDE_ALSO is the one opening, and it is part of the line: more nodes for one run only, put in front
+# of queue_run.sh and handed on by every link (a side run stays off the nodes the main run may want).
+# export MAXGPT_EXCLUDE="ac089,ac024${MAXGPT_EXCLUDE_ALSO:+,$MAXGPT_EXCLUDE_ALSO}"   # EDIT: no line at first; the nodes found faulty, as they are found
 # If Hugging Face downloads stall behind the proxy, try:  export HF_HUB_DISABLE_XET=1
