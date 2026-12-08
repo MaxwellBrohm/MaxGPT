@@ -121,17 +121,28 @@ def render_chatml(history: list[dict], user_input: str, tokenizer,
 def stream(model, tokenizer, prompt: str, device: str, context_window: int, *,
            max_new_tokens: int, temperature: float, top_k: int,
            repetition_penalty: float = 1.15, repetition_window: int = 64,
-           stop_id: int | None = None) -> Generator[str, None, None]:
+           stop_id: int | None = None, use_cache: bool = True) -> Generator[str, None, None]:
     """Token-by-token streaming for the ultra family. Stops cleanly on the stop token
-    (no string holdback needed) and never renders special tokens."""
+    (no string holdback needed) and never renders special tokens.
+
+    With use_cache the prompt is read once and every later step feeds only the newest token,
+    reusing the model's per-layer key/value cache, so a reply costs the same per token however
+    long the conversation is. Once the text is longer than the context window the cache cannot
+    slide (positions are absolute), so from there each step rereads the last window, as the
+    loop without a cache always does."""
     ids = tokenizer.encode(prompt)
     tokens = torch.tensor([ids], dtype=torch.long, device=device)
     gen: list[int] = []
     decoded, last = "", 0
+    past = None
     with torch.no_grad():
         for _ in range(max_new_tokens):
-            inp = tokens[:, -context_window:] if tokens.size(1) > context_window else tokens
-            logits, _ = model(inp)
+            if use_cache and tokens.size(1) <= context_window:
+                logits, past = model(tokens if past is None else tokens[:, -1:], past=past, use_cache=True)
+            else:
+                past = None
+                inp = tokens[:, -context_window:] if tokens.size(1) > context_window else tokens
+                logits, _ = model(inp)
             logits = logits[:, -1, :]
             if repetition_penalty != 1.0:
                 recent = tokens[0, -repetition_window:] if tokens.size(1) > repetition_window else tokens[0]

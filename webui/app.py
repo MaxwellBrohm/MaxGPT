@@ -144,6 +144,51 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         config_yaml=ROOT / "maxgpt-ultra" / "configs" / "shakedown.yaml",
         approx_params=113_000_000,
     ),
+    "MaxGPT-Ultra 20B base": ModelSpec(
+        folder=ROOT / "maxgpt-ultra",
+        checkpoint_filename="",
+        namespace="maxgpt_ultra_20b_base",
+        color="#FCA5A5",  # pale red: an early point of the Ultra run
+        blurb="20B · not chat-tuned",
+        summary="~1.1B params · the Ultra run finished at 20B tokens · before chat tuning",
+        bullets=(
+            "Pretraining only: this is the model before any chat tuning.",
+            "Here to show what chat tuning adds: ask it and MaxGPT-Ultra 20B the same question.",
+            "Its file: maxgpt-ultra/models/base20_step19073.pt.",
+        ),
+        family="ultra",
+        ckpt_candidates=(
+            ROOT / "maxgpt-ultra" / "models" / "base20_step19073.pt",
+        ),
+        tokenizer_candidates=(
+            ROOT / "maxgpt-ultra" / "tokenizer" / "maxgpt-ultra.tokenizer.json",
+        ),
+        config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
+        approx_params=1_100_000_000,
+    ),
+    "MaxGPT-Ultra 20B": ModelSpec(
+        folder=ROOT / "maxgpt-ultra",
+        checkpoint_filename="",
+        namespace="maxgpt_ultra_20b",
+        color="#F87171",  # light red: an early point of the Ultra run
+        blurb="20B · chat-tuned",
+        summary="~1.1B params · the Ultra run finished at 20B tokens · chat-tuned (SFT)",
+        bullets=(
+            "A copy of the Ultra run taken at 15B tokens and finished at 20B with its own learning-rate "
+            "decay, then chat-tuned on 354,529 conversations (two passes).",
+            "One fifth of the flagship's training: the first of the 20B / 50B / 100B comparison points.",
+            "Its file: maxgpt-ultra/models/ultra20_chat.pt.",
+        ),
+        family="ultra",
+        ckpt_candidates=(
+            ROOT / "maxgpt-ultra" / "models" / "ultra20_chat.pt",
+        ),
+        tokenizer_candidates=(
+            ROOT / "maxgpt-ultra" / "tokenizer" / "maxgpt-ultra.tokenizer.json",
+        ),
+        config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
+        approx_params=1_100_000_000,
+    ),
     "MaxGPT-Ultra": ModelSpec(
         folder=ROOT / "maxgpt-ultra",
         checkpoint_filename="",
@@ -165,7 +210,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ROOT / "maxgpt-ultra" / "models" / "ultra.tokenizer.json",
             ROOT / "maxgpt-ultra" / "tokenizer" / "maxgpt-ultra.tokenizer.json",
         ),
-        config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra.yaml",
+        # the run's own model section: ultra.yaml alone lacks the attention gate, value residual and
+        # norm scaling, and a weights file that carries no config of its own would not load with it
+        config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
         approx_params=1_100_000_000,
     ),
 }

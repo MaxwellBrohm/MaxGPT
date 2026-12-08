@@ -31,3 +31,6 @@ wandb/
 .DS_Store
 .ipynb_checkpoints/
 slurm/env.sh
+
+# local copies of trained models for the web UI (weights, tokenizers, downloads)
+models/
