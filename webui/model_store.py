@@ -33,6 +33,7 @@ class LoadedModel:
     checkpoint_step: int
     family: str = "legacy"            # "ultra" routes generation/prompting through ultra_backend
     stop_id: int | None = None        # ultra: token id to stop on (<|im_end|>)
+    system: str = ""                  # ultra: the system message put before every conversation
 
 
 def release_device_memory() -> None:

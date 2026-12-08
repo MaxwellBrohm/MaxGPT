@@ -102,10 +102,11 @@ def load(ckpt_path, tok_path, config_yaml, device: str) -> dict:
 
 
 def render_chatml(history: list[dict], user_input: str, tokenizer,
-                  context_window: int, max_new_tokens: int) -> tuple[str, int]:
-    """Build a ChatML prompt, dropping oldest turns until it fits the token budget."""
+                  context_window: int, max_new_tokens: int, system: str = "") -> tuple[str, int]:
+    """Build a ChatML prompt, dropping oldest turns until it fits the token budget. `system`, if
+    given, is the system message and is never dropped."""
     def to_msgs(turns):
-        m = []
+        m = [{"role": "system", "content": system}] if system else []
         for t in turns:
             m.append({"role": "user", "content": t["user"]})
             m.append({"role": "assistant", "content": t["assistant"]})
@@ -133,8 +134,16 @@ def stream(model, tokenizer, prompt: str, device: str, context_window: int, *,
     reusing the model's per-layer key/value cache, so a reply costs the same per token however
     long the conversation is. Once the text is longer than the context window the cache cannot
     slide (positions are absolute), so from there each step rereads the last window, as the
-    loop without a cache always does."""
+    loop without a cache always does.
+
+    Two things match how the models were trained and tuned. The text starts with the
+    start-of-text token: every training conversation followed one. And the repetition penalty
+    looks only at the reply so far, never at the prompt: using the user's own words, or ending
+    the turn with the same marker the prompt contains, is not repetition. Penalizing the prompt
+    made the chat-tuned 1.1B model answer "Hi!" with unrelated text."""
     ids = tokenizer.encode(prompt)
+    if not ids or ids[0] != tokenizer.bos_id:
+        ids = [tokenizer.bos_id] + ids
     tokens = torch.tensor([ids], dtype=torch.long, device=device)
     gen: list[int] = []
     decoded, last = "", 0
@@ -148,9 +157,8 @@ def stream(model, tokenizer, prompt: str, device: str, context_window: int, *,
                 inp = tokens[:, -context_window:] if tokens.size(1) > context_window else tokens
                 logits, _ = model(inp)
             logits = logits[:, -1, :]
-            if repetition_penalty != 1.0:
-                recent = tokens[0, -repetition_window:] if tokens.size(1) > repetition_window else tokens[0]
-                uniq = torch.unique(recent)
+            if repetition_penalty != 1.0 and gen:
+                uniq = torch.unique(torch.tensor(gen[-repetition_window:], dtype=torch.long, device=device))
                 rl = logits[0, uniq]
                 logits[0, uniq] = torch.where(rl > 0, rl / repetition_penalty, rl * repetition_penalty)
             logits = logits / max(1e-6, temperature)

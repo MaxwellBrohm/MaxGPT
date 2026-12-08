@@ -65,7 +65,14 @@ class ModelSpec:
     tokenizer_candidates: tuple = ()   # UltraTokenizer json paths to try in order
     config_yaml: object = None         # model config (fallback if the checkpoint lacks one)
     approx_params: int = 0             # param count for the arch panel (no GPT-2 formula)
+    system_prompt: str = ""            # the system message every conversation starts with (tells the model who it is)
+    temperature: float = 0.8           # the temperature the slider moves to when this model is picked
 
+
+# Who the chat-tuned Ultra models are told they are. Their tuning data has thousands of chats that
+# open with a system message, and none that says "you are MaxGPT": without this line each
+# conversation picks a different made-up identity.
+ULTRA_SYSTEM = "You are MaxGPT-Ultra, an AI assistant built from scratch by Max Brohm."
 
 MODEL_SPECS: dict[str, ModelSpec] = {
     "MaxGPT-1": ModelSpec(
@@ -197,6 +204,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ROOT / "maxgpt-ultra" / "tokenizer" / "maxgpt-ultra.tokenizer.json",
         ),
         config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
+        system_prompt=ULTRA_SYSTEM,
+        temperature=0.3,               # checked on the 20B model: at 0.8 a bare "Hi!" still drifted off, at 0.3 it never did
         approx_params=1_100_000_000,
     ),
     "MaxGPT-Ultra 50B": ModelSpec(
@@ -219,6 +228,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ROOT / "maxgpt-ultra" / "tokenizer" / "maxgpt-ultra.tokenizer.json",
         ),
         config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
+        system_prompt=ULTRA_SYSTEM,
+        temperature=0.3,               # checked on the 20B model: at 0.8 a bare "Hi!" still drifted off, at 0.3 it never did
         approx_params=1_100_000_000,
     ),
     "MaxGPT-Ultra": ModelSpec(
@@ -245,6 +256,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         # the run's own model section: ultra.yaml alone lacks the attention gate, value residual and
         # norm scaling, and a weights file that carries no config of its own would not load with it
         config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
+        system_prompt=ULTRA_SYSTEM,
+        temperature=0.3,               # checked on the 20B model: at 0.8 a bare "Hi!" still drifted off, at 0.3 it never did
         approx_params=1_100_000_000,
     ),
 }
@@ -378,7 +391,8 @@ def _load_model(name: str, device: str) -> LoadedModel:
         u = ultra_backend.load(ckpt, tok, spec.config_yaml, device)
         return LoadedModel(name=name, model=u["model"], tokenizer=u["tokenizer"],
                            context_window=u["context_window"], device=device,
-                           checkpoint_step=u["step"], family="ultra", stop_id=u["stop_id"])
+                           checkpoint_step=u["step"], family="ultra", stop_id=u["stop_id"],
+                           system=spec.system_prompt)
     classes = load_model_classes(spec.folder, spec.namespace)
     config = classes.Config()
 
@@ -553,10 +567,12 @@ def build_chat_prompt(
     tokenizer,
     context_window: int,
     max_new_tokens: int,
+    system: str = "",
 ) -> tuple[str, int]:
     """Returns (prompt, num_turns_dropped)."""
     if hasattr(tokenizer, "render_chat"):     # ultra family (UltraTokenizer) -> ChatML prompt
-        return ultra_backend.render_chatml(history, user_input, tokenizer, context_window, max_new_tokens)
+        return ultra_backend.render_chatml(history, user_input, tokenizer, context_window, max_new_tokens,
+                                           system=system)
     def render(turns: list[dict]) -> str:
         parts = [f"USER: {t['user']}\nASSISTANT: {t['assistant']}\n" for t in turns]
         parts.append(f"USER: {user_input}\nASSISTANT:")
@@ -934,7 +950,13 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Sampling")
-    temperature        = st.slider("Temperature",        0.1, 1.5, 0.8, 0.05, key="temperature")
+    # The temperature follows the selection: when the picked model(s) change, the slider moves to the
+    # lowest temperature those models were checked at. It stays the user's to move afterwards.
+    _picked = tuple(selected_models) if mode != "Chat" else ((selected_model,) if selected_model else ())
+    if st.session_state.get("_temperature_for") != _picked or "temperature" not in st.session_state:
+        st.session_state["_temperature_for"] = _picked
+        st.session_state["temperature"] = min([MODEL_SPECS[n].temperature for n in _picked], default=0.8)
+    temperature        = st.slider("Temperature",        0.1, 1.5, step=0.05, key="temperature")
     top_k              = st.slider("Top-K",              1,   100, 50,  1,    key="top_k")
     repetition_penalty = st.slider("Repetition penalty", 1.0, 2.0, 1.2, 0.05, key="repetition_penalty")
     max_new_tokens     = st.slider("Max new tokens",     50,  300, 200, 10,   key="max_new_tokens")
@@ -1047,7 +1069,7 @@ if mode == "Chat":
 
         prompt, dropped = build_chat_prompt(
             history, user_input, loaded.tokenizer,
-            loaded.context_window, max_new_tokens,
+            loaded.context_window, max_new_tokens, system=loaded.system,
         )
 
         with st.chat_message("assistant"):
@@ -1123,7 +1145,8 @@ else:
             lm = loaded_map[name]
             if lm.family == "ultra":          # build each model's prompt in its own format
                 prompt, _ = ultra_backend.render_chatml([], user_input, lm.tokenizer,
-                                                        lm.context_window, gen_kwargs["max_new_tokens"])
+                                                        lm.context_window, gen_kwargs["max_new_tokens"],
+                                                        system=lm.system)
             else:
                 prompt = f"USER: {user_input}\nASSISTANT:"
             threading.Thread(

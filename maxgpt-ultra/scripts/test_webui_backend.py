@@ -9,7 +9,9 @@ Checks, on a tiny random model with the real tokenizer:
   5. the stop token ends the reply;
   6. the store of loaded models (../webui/model_store.py) never loads twice for the same selection,
      lets go of models that are no longer selected, and refuses a selection too big for the machine;
-  7. a model the store lets go has its weights emptied, even while something still points at it.
+  7. a model the store lets go has its weights emptied, even while something still points at it;
+  8. the text given to the model starts with the start-of-text token, the repetition penalty reads
+     only the reply, and a system message leads the conversation and is never trimmed away.
 
 Run from maxgpt-ultra/:  ../venv/bin/python scripts/test_webui_backend.py
 """
@@ -59,7 +61,7 @@ def tiny(seq_len: int) -> MaxGPTUltra:
 class Rec:
     """The tokenizer, remembering the token ids of the reply as stream() last decoded them."""
     def __init__(self, tok):
-        self.tok, self.ids = tok, []
+        self.tok, self.ids, self.bos_id = tok, [], tok.bos_id
 
     def encode(self, text):
         return self.tok.encode(text)
@@ -125,7 +127,7 @@ def main() -> None:
     model.forward = spy
     say(model, tok, 12)
     model.forward = inner
-    assert seen[0] == (n_prompt, False), seen[:2]
+    assert seen[0] == (n_prompt + 1, False), seen[:2]      # the prompt and the start-of-text token before it
     assert seen[1:] == [(1, True)] * 11, seen
     print(f"   ok ({seen[0][0]} tokens first, then {len(seen) - 1} single tokens)")
 
@@ -193,6 +195,46 @@ def main() -> None:
     assert sum(t.numel() for t in kept.model.parameters()) == before, "the kept model lost its weights"
     assert say(kept.model, tok, 5)[1], "the kept model no longer writes"
     print(f"   ok ({before:,} values emptied, the kept model still writes)")
+
+    print("8. the text starts with the start-of-text token; the repetition penalty reads the reply only")
+    from tokenizer.tokenizer import END
+    pids = tok.encode(PROMPT)
+    X, Z = pids[2], pids[4]                                  # two tokens of the prompt
+    assert X != Z
+    Y = next(i for i in range(1000, 2000) if i not in pids)  # a token that is not in it
+
+    class Stub:
+        """A fake model that always prefers X, then Z, then Y."""
+        def __init__(self):
+            self.seen = []
+
+        def __call__(self, idx, past=None, use_cache=False):
+            self.seen.append(idx[0].tolist())
+            logits = torch.zeros(1, idx.size(1), 49152)
+            logits[..., X], logits[..., Z], logits[..., Y] = 2.0, 1.95, 1.9
+            return logits, ("cache",)
+
+    def run(text, **kw):
+        stub, rec = Stub(), Rec(tok)
+        list(ub.stream(stub, rec, text, "cpu", 64, max_new_tokens=4, temperature=1.0, top_k=1, **kw))
+        return stub.seen, rec.ids
+
+    seen, ids = run(PROMPT, repetition_penalty=1.2)
+    assert seen[0] == [tok.bos_id] + pids, "the start-of-text token must come first, once"
+    # X and Z are in the prompt, and that must not count against them: X comes first (2.0). Then X
+    # is in the reply and drops to 2.0 / 1.2 = 1.67, so Z (1.95) is next; a penalty that read the
+    # prompt would have Z at 1.63 and pick Y here. Then Z is in the reply too (1.63): Y (1.9). Then
+    # all three are penalized and X (1.67) leads again.
+    assert ids == [X, Z, Y, X], (ids, X, Z, Y)
+    seen, _ = run(END + PROMPT, repetition_penalty=1.2)
+    assert seen[0] == [tok.bos_id] + pids, "a prompt that already starts with the token gets no second one"
+    assert run(PROMPT, repetition_penalty=1.0)[1] == [X, X, X, X]
+    plain, _ = ub.render_chatml([], "hi", tok, 64, 8)
+    told, _ = ub.render_chatml([{"user": "a", "assistant": "b"}], "hi", tok, 64, 8, system="You are Z.")
+    assert "system" not in plain and told.startswith("<|im_start|>system\nYou are Z.<|im_end|>\n<|im_start|>user\n"), told[:80]
+    crowded, dropped = ub.render_chatml([{"user": "a " * 40, "assistant": "b " * 40}] * 3, "hi", tok, 64, 8, system="You are Z.")
+    assert dropped == 3 and crowded.startswith("<|im_start|>system\nYou are Z."), "the system message is never dropped"
+    print("   ok (reply ids X, Z, Y, X; the system message leads and survives trimming)")
 
     print("ALL CHECKS PASSED")
 
