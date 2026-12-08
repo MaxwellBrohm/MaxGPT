@@ -30,6 +30,7 @@ os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "1.0")
 import streamlit as st
 import torch
 
+import legacy_backend  # MaxGPT-1 / 2 / 3 / 3.5 (the GPT-2-style family)
 import ultra_backend   # MaxGPT-Mini / MaxGPT-Ultra (new-architecture "ultra" family)
 from model_store import (LoadedModel, ModelStore, dispose, fits, machine_ram_bytes,
                          release_device_memory)
@@ -101,6 +102,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "trained for ~2B token-passes (4 epochs ≈ Chinchilla-optimal for 110M).",
             "Visibly better multi-turn coherence and broader knowledge than MaxGPT-1.",
         ),
+        temperature=0.5,               # steadier lists than at 0.8, less looping than at 0.3
     ),
     "MaxGPT-3": ModelSpec(
         folder=ROOT / "maxgpt-3",
@@ -115,6 +117,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "Cosmopedia v2, OpenOrca, WildChat-1M, HH-RLHF.",
             "Targets ~20B token-passes (~4× Chinchilla for 235M) for maximum output quality.",
         ),
+        temperature=0.5,               # most replies end by themselves here
     ),
     "MaxGPT-3.5": ModelSpec(
         folder=ROOT / "maxgpt-3",  # shares maxgpt-3's code + tokenizer
@@ -131,6 +134,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "A trade-off (per blind eval): more assistant-like and factually structured, but "
             "more verbose — base MaxGPT-3 still wins on concise, open-ended single-turn replies.",
         ),
+        temperature=0.3,               # at 0.3 it named Paris and stayed on the question; at 0.8 it wandered
     ),
     "MaxGPT-Mini": ModelSpec(
         folder=ROOT / "maxgpt-ultra",
@@ -160,6 +164,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         ),
         config_yaml=ROOT / "maxgpt-ultra" / "configs" / "shakedown.yaml",
         approx_params=113_000_000,
+        temperature=0.5,               # a little steadier than 0.8; the content is as often wrong at any setting
     ),
     "MaxGPT-Ultra 20B Pre-Chat": ModelSpec(
         folder=ROOT / "maxgpt-ultra",
@@ -262,7 +267,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     ),
 }
 
-STOP_STRING = "USER:"
+STOP_STRING = legacy_backend.STOP_STRING
 
 
 # ============================================================================
@@ -499,67 +504,12 @@ def _streaming_generate(
             repetition_penalty=repetition_penalty, repetition_window=repetition_window,
             stop_id=loaded.stop_id)
         return
-    model = loaded.model
-    tokenizer = loaded.tokenizer
-    device = loaded.device
-    context_window = loaded.context_window
+    yield from legacy_backend.stream(
+        loaded.model, loaded.tokenizer, prompt, loaded.device, loaded.context_window,
+        max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
+        repetition_penalty=repetition_penalty, repetition_window=repetition_window,
+        stop_string=stop_string)
 
-    prompt_ids = tokenizer.encode(prompt)
-    tokens = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-
-    generated_ids: list[int] = []
-    decoded_full = ""
-    last_yielded_len = 0
-    holdback = len(stop_string)
-
-    with torch.no_grad():
-        for _ in range(max_new_tokens):
-            input_tokens = tokens[:, -context_window:] if tokens.size(1) > context_window else tokens
-            logits, _ = model(input_tokens)
-            logits = logits[:, -1, :]
-
-            if repetition_penalty != 1.0:
-                recent = tokens[0, -repetition_window:] if tokens.size(1) > repetition_window else tokens[0]
-                unique_recent = torch.unique(recent)
-                recent_logits = logits[0, unique_recent]
-                logits[0, unique_recent] = torch.where(
-                    recent_logits > 0,
-                    recent_logits / repetition_penalty,
-                    recent_logits * repetition_penalty,
-                )
-
-            logits = logits / temperature
-
-            if top_k is not None:
-                top_values, _ = torch.topk(logits, top_k, dim=-1)
-                threshold = top_values[:, -1].unsqueeze(-1)
-                logits = torch.where(logits < threshold, float("-inf"), logits)
-
-            probs = torch.softmax(logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
-            tokens = torch.cat([tokens, next_token], dim=1)
-            generated_ids.append(next_token.item())
-
-            decoded_full = tokenizer.decode(generated_ids)
-
-            stop_idx = decoded_full.find(stop_string)
-            if stop_idx >= 0:
-                if stop_idx > last_yielded_len:
-                    yield decoded_full[last_yielded_len:stop_idx]
-                return
-
-            safe_len = max(last_yielded_len, len(decoded_full) - holdback)
-            if safe_len > last_yielded_len:
-                yield decoded_full[last_yielded_len:safe_len]
-                last_yielded_len = safe_len
-
-    if last_yielded_len < len(decoded_full):
-        yield decoded_full[last_yielded_len:]
-
-
-# ============================================================================
-# Multi-turn prompt building with sliding-window history truncation
-# ============================================================================
 
 def build_chat_prompt(
     history: list[dict],
@@ -573,21 +523,7 @@ def build_chat_prompt(
     if hasattr(tokenizer, "render_chat"):     # ultra family (UltraTokenizer) -> ChatML prompt
         return ultra_backend.render_chatml(history, user_input, tokenizer, context_window, max_new_tokens,
                                            system=system)
-    def render(turns: list[dict]) -> str:
-        parts = [f"USER: {t['user']}\nASSISTANT: {t['assistant']}\n" for t in turns]
-        parts.append(f"USER: {user_input}\nASSISTANT:")
-        return "".join(parts)
-
-    budget = max(1, context_window - max_new_tokens)
-    turns = list(history)
-    dropped = 0
-
-    while True:
-        prompt = render(turns)
-        if len(tokenizer.encode(prompt)) <= budget or not turns:
-            return prompt, dropped
-        turns.pop(0)
-        dropped += 1
+    return legacy_backend.render_chat(history, user_input, tokenizer, context_window, max_new_tokens)
 
 
 # ============================================================================
@@ -1148,7 +1084,7 @@ else:
                                                         lm.context_window, gen_kwargs["max_new_tokens"],
                                                         system=lm.system)
             else:
-                prompt = f"USER: {user_input}\nASSISTANT:"
+                prompt = legacy_backend.render([], user_input)
             threading.Thread(
                 target=compare_worker,
                 args=(lm, prompt, gen_kwargs, q),

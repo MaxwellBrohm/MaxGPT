@@ -11,7 +11,9 @@ Checks, on a tiny random model with the real tokenizer:
      lets go of models that are no longer selected, and refuses a selection too big for the machine;
   7. a model the store lets go has its weights emptied, even while something still points at it;
   8. the text given to the model starts with the start-of-text token, the repetition penalty reads
-     only the reply, and a system message leads the conversation and is never trimmed away.
+     only the reply, and a system message leads the conversation and is never trimmed away;
+  9. the older models (../webui/legacy_backend.py): the prompt ends with "ASSISTANT: ", old turns are
+     dropped to fit, the repetition penalty reads only the reply, and "USER:" ends the reply.
 
 Run from maxgpt-ultra/:  ../venv/bin/python scripts/test_webui_backend.py
 """
@@ -235,6 +237,52 @@ def main() -> None:
     crowded, dropped = ub.render_chatml([{"user": "a " * 40, "assistant": "b " * 40}] * 3, "hi", tok, 64, 8, system="You are Z.")
     assert dropped == 3 and crowded.startswith("<|im_start|>system\nYou are Z."), "the system message is never dropped"
     print("   ok (reply ids X, Z, Y, X; the system message leads and survives trimming)")
+
+    print("9. the older models: the prompt ends with 'ASSISTANT: ', the penalty reads the reply, 'USER:' ends it")
+    import legacy_backend as lb
+    assert lb.render([], "hi") == "USER: hi\nASSISTANT: "
+    assert lb.render([{"user": "a", "assistant": "b"}], "c") == "USER: a\nASSISTANT: b\nUSER: c\nASSISTANT: "
+
+    class Chars:
+        """A tokenizer of single characters."""
+        def encode(self, text):
+            return [ord(c) for c in text]
+
+        def decode(self, ids):
+            return "".join(chr(i) for i in ids)
+
+    # a turn is 79 characters and the last part 20: with room for 100, one of three old turns stays
+    prompt, dropped = lb.render_chat([{"user": "x" * 30, "assistant": "y" * 30}] * 3, "hi", Chars(), 120, 20)
+    assert dropped == 2 and len(prompt) == 99 and prompt.endswith("USER: hi\nASSISTANT: "), (dropped, len(prompt))
+
+    class Prefers:
+        """A fake model that always scores a, then b, then c highest."""
+        def __call__(self, idx):
+            logits = torch.zeros(1, idx.size(1), 256)
+            logits[..., ord("a")], logits[..., ord("b")], logits[..., ord("c")] = 2.0, 1.95, 1.9
+            return logits, None
+
+    # a and b are in the prompt and c is not: the same reasoning as in check 8 gives a, b, c, a
+    out = "".join(lb.stream(Prefers(), Chars(), "USER: ab\nASSISTANT: ", "cpu", 64, max_new_tokens=4,
+                            temperature=1.0, top_k=1, repetition_penalty=1.2))
+    assert out == "abca", out
+
+    class Spells:
+        """A fake model that writes a fixed text, one character a step."""
+        def __init__(self, text):
+            self.text, self.i = text, 0
+
+        def __call__(self, idx):
+            logits = torch.zeros(1, idx.size(1), 256)
+            logits[..., ord(self.text[self.i])] = 5.0
+            self.i += 1
+            return logits, None
+
+    model9 = Spells("ok\nUSER: never shown")
+    pieces = list(lb.stream(model9, Chars(), "USER: q\nASSISTANT: ", "cpu", 64, max_new_tokens=20,
+                            temperature=1.0, top_k=1, repetition_penalty=1.0))
+    assert "".join(pieces) == "ok\n" and model9.i == len("ok\nUSER:"), (pieces, model9.i)
+    print("   ok (reply 'abca'; stopped at 'USER:' after 'ok')")
 
     print("ALL CHECKS PASSED")
 

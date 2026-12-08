@@ -123,6 +123,17 @@ def render_chatml(history: list[dict], user_input: str, tokenizer,
         dropped += 1
 
 
+def penalize_repeats(logits: torch.Tensor, reply_ids: list[int], penalty: float, window: int = 64) -> torch.Tensor:
+    """Push down, in the next-token scores `logits` (1, vocab), every token the reply has used in
+    its last `window` tokens. Only the reply is passed in, never the prompt."""
+    if penalty == 1.0 or not reply_ids:
+        return logits
+    used = torch.unique(torch.tensor(reply_ids[-window:], dtype=torch.long, device=logits.device))
+    scores = logits[0, used]
+    logits[0, used] = torch.where(scores > 0, scores / penalty, scores * penalty)
+    return logits
+
+
 def stream(model, tokenizer, prompt: str, device: str, context_window: int, *,
            max_new_tokens: int, temperature: float, top_k: int,
            repetition_penalty: float = 1.15, repetition_window: int = 64,
@@ -157,10 +168,7 @@ def stream(model, tokenizer, prompt: str, device: str, context_window: int, *,
                 inp = tokens[:, -context_window:] if tokens.size(1) > context_window else tokens
                 logits, _ = model(inp)
             logits = logits[:, -1, :]
-            if repetition_penalty != 1.0 and gen:
-                uniq = torch.unique(torch.tensor(gen[-repetition_window:], dtype=torch.long, device=device))
-                rl = logits[0, uniq]
-                logits[0, uniq] = torch.where(rl > 0, rl / repetition_penalty, rl * repetition_penalty)
+            logits = penalize_repeats(logits, gen, repetition_penalty, repetition_window)
             logits = logits / max(1e-6, temperature)
             if top_k:
                 tv, _ = torch.topk(logits, min(top_k, logits.size(-1)), dim=-1)
