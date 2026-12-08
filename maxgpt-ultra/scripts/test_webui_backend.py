@@ -13,7 +13,8 @@ Checks, on a tiny random model with the real tokenizer:
   8. the text given to the model starts with the start-of-text token, the repetition penalty reads
      only the reply, and a system message leads the conversation and is never trimmed away;
   9. the older models (../webui/legacy_backend.py): the prompt ends with "ASSISTANT: ", old turns are
-     dropped to fit, the repetition penalty reads only the reply, and "USER:" ends the reply.
+     dropped to fit, the repetition penalty reads only the reply, and "USER:" ends the reply;
+ 10. each older model's own sample.py (../maxgpt-1, -2, -3) follows the same two rules.
 
 Run from maxgpt-ultra/:  ../venv/bin/python scripts/test_webui_backend.py
 """
@@ -283,6 +284,34 @@ def main() -> None:
                             temperature=1.0, top_k=1, repetition_penalty=1.0))
     assert "".join(pieces) == "ok\n" and model9.i == len("ok\nUSER:"), (pieces, model9.i)
     print("   ok (reply 'abca'; stopped at 'USER:' after 'ok')")
+
+    print("10. the older models' own sample.py: the same prompt ending and the same penalty rule")
+    import subprocess
+    probe = r'''
+import torch, sample
+class Chars:
+    def encode(self, text): return [ord(c) for c in text]
+    def decode(self, ids): return "".join(chr(i) for i in ids)
+class Prefers:
+    context_window = 64
+    def eval(self): return self
+    def __call__(self, idx):
+        logits = torch.zeros(1, idx.size(1), 256)
+        logits[..., ord("a")], logits[..., ord("b")], logits[..., ord("c")] = 2.0, 1.95, 1.9
+        return logits, None
+text = sample.generate(Prefers(), Chars(), "USER: ab\\nASSISTANT: ", 4, 1.0, 1, "cpu", repetition_penalty=1.2)
+print("REPLY=" + text[-4:])
+'''
+    family = os.path.dirname(ROOT)
+    for folder in ("maxgpt-1", "maxgpt-2", "maxgpt-3"):
+        source = open(os.path.join(family, folder, "sample.py"), encoding="utf-8").read()
+        assert 'prompt = f"USER: {user_input}\\nASSISTANT: "' in source, f"{folder}/sample.py: the prompt must end with a space"
+        assert '\\nASSISTANT:"' not in source, f"{folder}/sample.py still builds a prompt without the space"
+        if folder == "maxgpt-1":
+            continue                                  # MaxGPT-1's script has no repetition penalty
+        r = subprocess.run([sys.executable, "-c", probe], cwd=os.path.join(family, folder), capture_output=True, text=True)
+        assert "REPLY=abca" in r.stdout, (folder, r.stdout[-200:], r.stderr[-400:])
+    print("   ok (three scripts end the prompt with the space; MaxGPT-2 and 3 reply 'abca')")
 
     print("ALL CHECKS PASSED")
 

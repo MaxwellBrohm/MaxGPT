@@ -101,8 +101,11 @@ def main():
         if user_input.strip().lower() in ["quit", "exit"]:
             break
         
-        # Format prompt in the same format as training data
-        prompt = f"USER: {user_input}\nASSISTANT:"
+        # Format prompt in the same format as training data. The space after "ASSISTANT:" matters:
+        # the training text was "ASSISTANT: reply", and the tokenizer learned the end of a question
+        # together with "ASSISTANT: " as one piece. Without the space the prompt ends in pieces the
+        # model never saw there and the reply starts in the middle of a sentence (fixed 2026-12-08).
+        prompt = f"USER: {user_input}\nASSISTANT: "
         
         # Generate
         full_text = generate(
@@ -123,7 +126,7 @@ def main():
         if "USER:" in generated:
             generated = generated.split("USER:")[0]
         
-        print(f"ASSISTANT:{generated}\n")
+        print(f"ASSISTANT: {generated}\n")
 
 if __name__ == "__main__":
     main()

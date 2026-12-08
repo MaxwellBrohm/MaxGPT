@@ -24,6 +24,7 @@ def generate(model, tokenizer, prompt, max_new_tokens, temperature, top_k, devic
 
     # Encode the prompt → list of token IDs
     token_ids = tokenizer.encode(prompt)
+    prompt_len = len(token_ids)   # the repetition penalty below counts only what comes after
 
     # Convert to tensor of shape (1, T) — batch size 1
     tokens = torch.tensor([token_ids], dtype=torch.long, device=device)
@@ -55,8 +56,12 @@ def generate(model, tokenizer, prompt, max_new_tokens, temperature, top_k, devic
             # i.e., less likely after softmax.
             # This fixes the low-entropy loops where a small model gets stuck
             # repeating the same token over and over (e.g., "Bitcoin.com / Bitcoin.com").
-            if repetition_penalty != 1.0:
-                recent = tokens[0, -repetition_window:] if tokens.size(1) > repetition_window else tokens[0]
+            # Only the reply so far counts, never the prompt: counting the prompt pushed down the
+            # user's own words, so a question about tea was answered about coffee. Changed
+            # 2026-12-08; the evaluations in this folder were run before that (see the README).
+            reply = tokens[0, prompt_len:]
+            if repetition_penalty != 1.0 and reply.numel() > 0:
+                recent = reply[-repetition_window:]
                 unique_recent = torch.unique(recent)
                 recent_logits = logits[0, unique_recent]
                 penalized = torch.where(
@@ -130,8 +135,11 @@ def main():
         if user_input.strip().lower() in ["quit", "exit"]:
             break
         
-        # Format prompt in the same format as training data
-        prompt = f"USER: {user_input}\nASSISTANT:"
+        # Format prompt in the same format as training data. The space after "ASSISTANT:" matters:
+        # the training text was "ASSISTANT: reply", and the tokenizer learned the end of a question
+        # together with "ASSISTANT: " as one piece. Without the space the prompt ends in pieces the
+        # model never saw there and the reply starts in the middle of a sentence (fixed 2026-12-08).
+        prompt = f"USER: {user_input}\nASSISTANT: "
         
         # Generate
         full_text = generate(
@@ -152,7 +160,7 @@ def main():
         if "USER:" in generated:
             generated = generated.split("USER:")[0]
         
-        print(f"ASSISTANT:{generated}\n")
+        print(f"ASSISTANT: {generated}\n")
 
 if __name__ == "__main__":
     main()
