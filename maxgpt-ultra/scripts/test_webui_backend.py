@@ -6,7 +6,10 @@ Checks, on a tiny random model with the real tokenizer:
   2. stream() with the key/value cache writes exactly what the loop without a cache writes;
   3. the cache is really used (after the prompt, every step feeds one token);
   4. text that grows past the context window keeps going and still matches;
-  5. the stop token ends the reply.
+  5. the stop token ends the reply;
+  6. the store of loaded models (../webui/model_store.py) never loads twice for the same selection,
+     lets go of models that are no longer selected, and refuses a selection too big for the machine;
+  7. a model the store lets go has its weights emptied, even while something still points at it.
 
 Run from maxgpt-ultra/:  ../venv/bin/python scripts/test_webui_backend.py
 """
@@ -142,6 +145,54 @@ def main() -> None:
     stopped, stopped_ids = say(model, tok, 40, stop_id=ids[k])
     assert stopped_ids == ids[:k] and stopped == tok.decode(ids[:k], skip_special=True), (stopped_ids, ids[:k])
     print(f"   ok (stopped after {k} of {len(ids)} tokens)")
+
+    print("6. the model store: a click never loads again, unselected models are let go")
+    from model_store import LoadedModel, ModelStore, dispose, fits
+    freed, made, emptied = [], [], []
+    store = ModelStore(release=lambda: freed.append(1), dispose=emptied.append)
+
+    def loader(n):
+        def run():
+            made.append(n)
+            return object()
+        return run
+
+    six = ["m1", "m2", "m3", "m4", "m5", "m6"]
+    first = {n: store.get(n, loader(n)) for n in six}
+    for _ in range(5):                               # five more clicks with the same six selected
+        again = {n: store.get(n, loader(n)) for n in six}
+        assert all(again[n] is first[n] for n in six), "a click handed back a different model"
+    assert made == six and store.loads == 6, (made, store.loads)
+    n_freed = len(freed)
+    assert store.keep_only(six) == [] and len(freed) == n_freed, "nothing was dropped, so nothing to free"
+    assert emptied == [], "a kept model was emptied"
+    gone = store.keep_only(["m2", "m5"])
+    assert sorted(gone) == ["m1", "m3", "m4", "m6"] and sorted(store.names()) == ["m2", "m5"], (gone, store.names())
+    assert len(emptied) == 4 and all(any(e is first[n] for e in emptied) for n in gone), "every dropped model is emptied"
+    assert not any(e is first["m2"] or e is first["m5"] for e in emptied), "a kept model was emptied"
+    assert len(freed) == n_freed + 1, "dropping models must empty the device's memory cache"
+    assert store.get("m2", loader("m2")) is first["m2"] and store.loads == 6
+    assert store.get("m1", loader("m1")) is not first["m1"] and store.loads == 7
+    gb = 1024 ** 3
+    ok, need = fits([23e6, 110e6, 235e6, 235e6, 113e6, 1.1e9], 24 * gb)
+    assert ok and 7.0 < need < 7.6, (ok, need)
+    ok, need = fits([1.1e9] * 4, 24 * gb)
+    assert not ok and 17 < need < 18, (ok, need)
+    assert fits([1.1e9] * 4, 0)[0], "memory size unknown: do not refuse"
+    print(f"   ok (6 loads for 36 requests; {len(gone)} dropped and freed)")
+
+    print("7. a dropped model's weights are gone even while something still points at it")
+    real = ModelStore(dispose=dispose)
+    kept = real.get("a", lambda: LoadedModel("a", tiny(16), tok, 16, "cpu", 1))
+    held = real.get("b", lambda: LoadedModel("b", tiny(16), tok, 16, "cpu", 1))   # `held` stands for an old run's variable
+    module = held.model
+    before = sum(t.numel() for t in module.parameters())
+    assert before > 1_000_000
+    assert real.keep_only(["a"]) == ["b"]
+    assert held.model is None and sum(t.numel() for t in list(module.parameters()) + list(module.buffers())) == 0
+    assert sum(t.numel() for t in kept.model.parameters()) == before, "the kept model lost its weights"
+    assert say(kept.model, tok, 5)[1], "the kept model no longer writes"
+    print(f"   ok ({before:,} values emptied, the kept model still writes)")
 
     print("ALL CHECKS PASSED")
 

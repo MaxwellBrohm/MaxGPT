@@ -19,10 +19,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Generator
 
+import os
+
+# Before torch starts: on Apple GPUs PyTorch keeps freed memory in its own pool and only starts
+# handing it back at 1.4x of what macOS recommends for the machine (26.7 GB on a 24 GB Mac, so it
+# never did). Start trimming at 0.6x and refuse to go past 1.0x. Values already set outside win.
+os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.6")
+os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "1.0")
+
 import streamlit as st
 import torch
 
 import ultra_backend   # MaxGPT-Mini / MaxGPT-Ultra (new-architecture "ultra" family)
+from model_store import (LoadedModel, ModelStore, dispose, fits, machine_ram_bytes,
+                         release_device_memory)
 
 
 # ============================================================================
@@ -347,22 +357,18 @@ def arch_info(name: str) -> dict:
 # Model loading (cached by Streamlit so reruns don't reload from disk)
 # ============================================================================
 
-@dataclass
-class LoadedModel:
-    name: str
-    model: torch.nn.Module
-    tokenizer: object
-    context_window: int
-    device: str
-    checkpoint_step: int
-    family: str = "legacy"            # "ultra" routes generation/prompting through ultra_backend
-    stop_id: int | None = None        # ultra: token id to stop on (<|im_end|>)
+@st.cache_resource(show_spinner=False)
+def model_store() -> ModelStore:
+    """The one store of loaded models, alive across reruns (model_store.py has the rules)."""
+    return ModelStore(release_device_memory, dispose)
 
 
-# at most two models stay loaded: each Ultra entry is 4.4 GB of memory, and switching through all of
-# them on a 24 GB machine pushed it deep into swap
-@st.cache_resource(show_spinner=False, max_entries=2)
 def load_model(name: str, device: str) -> LoadedModel:
+    """The loaded model; it is read from disk only the first time it is asked for."""
+    return model_store().get(name, lambda: _load_model(name, device))
+
+
+def _load_model(name: str, device: str) -> LoadedModel:
     spec = MODEL_SPECS[name]
     if spec.family == "ultra":
         ckpt = ultra_backend.resolve_checkpoint(spec.ckpt_candidates)
@@ -407,7 +413,9 @@ def load_model(name: str, device: str) -> LoadedModel:
         if full in sys.modules:
             sys.modules[bare] = sys.modules[full]
     try:
-        checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
+        # into ordinary memory, not onto the device: the file also holds the optimizer's state,
+        # two more copies of the weights that inference never needs
+        checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     finally:
         for bare, prev in alias_backup.items():
             if prev is None:
@@ -424,6 +432,8 @@ def load_model(name: str, device: str) -> LoadedModel:
     if any(k.startswith("_orig_mod.") for k in state_dict):
         state_dict = {k.removeprefix("_orig_mod."): v for k, v in state_dict.items()}
     model.load_state_dict(state_dict)
+    step = checkpoint.get("step", -1)
+    del checkpoint, state_dict
     model.to(device).eval()
 
     tokenizer = classes.BPETokenizer()
@@ -435,7 +445,7 @@ def load_model(name: str, device: str) -> LoadedModel:
         tokenizer=tokenizer,
         context_window=config.context_window,
         device=device,
-        checkpoint_step=checkpoint.get("step", -1),
+        checkpoint_step=step,
     )
 
 
@@ -450,7 +460,15 @@ def load_model(name: str, device: str) -> LoadedModel:
 # before we cut the generation.
 # ============================================================================
 
-def streaming_generate(
+def streaming_generate(loaded: LoadedModel, prompt: str, **gen_kwargs) -> Generator[str, None, None]:
+    """One reply, streamed; when it ends (or is cut short) the memory it used along the way goes back."""
+    try:
+        yield from _streaming_generate(loaded, prompt, **gen_kwargs)
+    finally:
+        release_device_memory()
+
+
+def _streaming_generate(
     loaded: LoadedModel,
     prompt: str,
     max_new_tokens: int,
@@ -1001,6 +1019,7 @@ if mode == "Chat":
         st.info("Pick a model with a checkpoint to start chatting.")
         st.stop()
 
+    model_store().keep_only([selected_model])        # one model in memory while chatting
     with st.spinner(f"Loading {selected_model}..."):
         loaded = load_model(selected_model, device)
 
@@ -1053,6 +1072,12 @@ else:
         st.info("Pick at least one model with a checkpoint.")
         st.stop()
 
+    ok, need_gb = fits([arch_info(n)["n_params"] for n in selected_models], machine_ram_bytes())
+    if not ok:
+        st.error(f"These {len(selected_models)} models need about {need_gb:.0f} GB of memory together "
+                 f"and this machine has {machine_ram_bytes() / 1e9:.0f} GB. Pick fewer of the 1.1B ones.")
+        st.stop()
+    model_store().keep_only(selected_models)         # the models being compared, and no others
     loaded_map: dict[str, LoadedModel] = {}
     with st.spinner(f"Loading {len(selected_models)} model(s)..."):
         for name in selected_models:
