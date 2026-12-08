@@ -935,3 +935,25 @@ of the other cards in the same job means the card is being kept waiting.
   single core as its affinity. That is how the oneCCL worker was told apart from the rest.
 - The compile cache is kept apart from the H100 one (`maxgpt-inductor-cache-xpu`). With a warm
   cache a job is training 15 to 60 seconds after its model is built.
+
+**Additions, 7 and 8 Dec 2026.**
+- The help desk answered the report of the four nodes with a bad card on 7 Dec: the GPUs are
+  attached to the nodes over a composable PCIe fabric and sometimes drop out through user jobs,
+  and a node is drained once the site is told. All four reported nodes (ac024, ac068, ac089,
+  ac099) were draining that evening. Reporting is worth the email.
+- Eight cards spread over four linked 2-card nodes (ac082, ac087, ac097, ac100) did not train:
+  every node passed its card check, oneCCL came up, and then nothing for 21 minutes, no first
+  exchange, until the time limit. Two linked 4-card nodes work with the same code. Not looked
+  into further.
+- Chat fine-tuning of the 1.09B model (65,536 tokens a step): one card 7,400 to 7,600 tokens per
+  second, two linked cards 12,000, four linked cards 20,400. About 15 minutes pass between the
+  start of the job and its first step. On a 2-card node whose cores were taken by other users'
+  CPU jobs (89 of 96 allocated) the same job ran at 10,600 for a few hours.
+- `--dependency=singleton` once more: three jobs of one name were queued as "four linked cards,
+  else two, else one", the smaller ones with a later `--begin`. The four-card job could not start
+  for two days, and the other two waited behind it with `Dependency=singleton(unfulfilled)`
+  although nothing of that name was running. Cancelling the first released the second within
+  seconds. `sbatch --test-only` had predicted starts 8 hours away for jobs that then started at once.
+- Scoring a checkpoint on five benchmark test sets (19,472 questions) took 24 minutes on one
+  card for two checkpoints, and such a job started within seconds.
+- A one-page version of these notes for someone new: [aces_quick_start.md](aces_quick_start.md).
