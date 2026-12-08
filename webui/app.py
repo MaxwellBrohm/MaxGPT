@@ -144,12 +144,12 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         config_yaml=ROOT / "maxgpt-ultra" / "configs" / "shakedown.yaml",
         approx_params=113_000_000,
     ),
-    "MaxGPT-Ultra 20B base": ModelSpec(
+    "MaxGPT-Ultra 20B Pre-Chat": ModelSpec(
         folder=ROOT / "maxgpt-ultra",
         checkpoint_filename="",
-        namespace="maxgpt_ultra_20b_base",
+        namespace="maxgpt_ultra_20b_prechat",
         color="#FCA5A5",  # pale red: an early point of the Ultra run
-        blurb="20B · not chat-tuned",
+        blurb="mid-training · pre-chat",
         summary="~1.1B params · the Ultra run finished at 20B tokens · before chat tuning",
         bullets=(
             "Pretraining only: this is the model before any chat tuning.",
@@ -171,7 +171,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         checkpoint_filename="",
         namespace="maxgpt_ultra_20b",
         color="#F87171",  # light red: an early point of the Ultra run
-        blurb="20B · chat-tuned",
+        blurb="mid-training · 20B",
         summary="~1.1B params · the Ultra run finished at 20B tokens · chat-tuned (SFT)",
         bullets=(
             "A copy of the Ultra run taken at 15B tokens and finished at 20B with its own learning-rate "
@@ -189,12 +189,34 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
         approx_params=1_100_000_000,
     ),
+    "MaxGPT-Ultra 50B": ModelSpec(
+        folder=ROOT / "maxgpt-ultra",
+        checkpoint_filename="",
+        namespace="maxgpt_ultra_50b",
+        color="#F25F5F",  # between the 20B red and the flagship's
+        blurb="mid-training · 50B",
+        summary="~1.1B params · the Ultra run at 50B tokens · chat-tuned (SFT)",
+        bullets=(
+            "Half of the flagship's training: the second of the 20B / 50B / 100B comparison points.",
+            "Arrives when the run passes 50B tokens and that model has been chat-tuned.",
+            "Its file: maxgpt-ultra/models/ultra50_chat.pt.",
+        ),
+        family="ultra",
+        ckpt_candidates=(
+            ROOT / "maxgpt-ultra" / "models" / "ultra50_chat.pt",
+        ),
+        tokenizer_candidates=(
+            ROOT / "maxgpt-ultra" / "tokenizer" / "maxgpt-ultra.tokenizer.json",
+        ),
+        config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
+        approx_params=1_100_000_000,
+    ),
     "MaxGPT-Ultra": ModelSpec(
         folder=ROOT / "maxgpt-ultra",
         checkpoint_filename="",
         namespace="maxgpt_ultra",
         color="#EF4444",  # red
-        blurb="modern · flagship",
+        blurb="flagship · 100B",
         summary="~1.1B params · same modern arch as Mini · ~100B tokens · SFT+DPO+RAG",
         bullets=(
             "The flagship: ~1.1B params trained on ~100B tokens of FineWeb-Edu / Cosmopedia / code / math.",
@@ -337,7 +359,9 @@ class LoadedModel:
     stop_id: int | None = None        # ultra: token id to stop on (<|im_end|>)
 
 
-@st.cache_resource(show_spinner=False)
+# at most two models stay loaded: each Ultra entry is 4.4 GB of memory, and switching through all of
+# them on a 24 GB machine pushed it deep into swap
+@st.cache_resource(show_spinner=False, max_entries=2)
 def load_model(name: str, device: str) -> LoadedModel:
     spec = MODEL_SPECS[name]
     if spec.family == "ultra":

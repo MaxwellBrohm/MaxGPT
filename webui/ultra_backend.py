@@ -79,7 +79,9 @@ def load(ckpt_path, tok_path, config_yaml, device: str) -> dict:
     The checkpoint is all dicts/tensors (no pickled custom classes), so no sys.modules
     aliasing games are needed, unlike the legacy loader."""
     M = _mod()
-    ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+    # read into ordinary memory first and let go of the file's copy before the move to the device:
+    # loading straight onto the device kept three copies of a 4.4 GB model alive at once
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     try:                                            # the trained config is the source of truth
         cfg = M.ModelConfig(**ck["model_cfg"])
     except Exception:
@@ -89,12 +91,14 @@ def load(ckpt_path, tok_path, config_yaml, device: str) -> dict:
     if any(k.startswith("_orig_mod.") for k in sd):
         sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
     model.load_state_dict(sd)
+    step = int(ck.get("step", -1))
+    del ck, sd
     model.to(device).eval()
     tok = M.UltraTokenizer(str(tok_path))
     stop_id = tok.specials.get(M.IM_END, tok.eos_id)   # ChatML assistant turns end with <|im_end|>
     return {"model": model, "tokenizer": tok,
             "context_window": int(getattr(cfg, "seq_len", 1024)),
-            "step": int(ck.get("step", -1)), "stop_id": stop_id}
+            "step": step, "stop_id": stop_id}
 
 
 def render_chatml(history: list[dict], user_input: str, tokenizer,
