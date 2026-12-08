@@ -73,7 +73,7 @@ class ModelSpec:
 # Who the chat-tuned Ultra models are told they are. Their tuning data has thousands of chats that
 # open with a system message, and none that says "you are MaxGPT": without this line each
 # conversation picks a different made-up identity.
-ULTRA_SYSTEM = "You are MaxGPT-Ultra, an AI assistant built from scratch by Max Brohm."
+ULTRA_SYSTEM = "You are MaxGPT-Ultra, an AI assistant built from scratch by Maxwell Brohm."
 
 MODEL_SPECS: dict[str, ModelSpec] = {
     "MaxGPT-1": ModelSpec(
