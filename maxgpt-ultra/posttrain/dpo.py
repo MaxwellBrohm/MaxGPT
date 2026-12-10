@@ -469,24 +469,56 @@ def pair_margin_ok(ex: dict, min_margin: float) -> bool:
         return True
 
 
+def pair_language_ok(ex: dict, language: str | None) -> bool:
+    """True unless the row names a language and it is another one (UltraMix: "EN", "ZH", ...)."""
+    have = ex.get("language")
+    return language is None or have is None or str(have).strip().upper() == language.upper()
+
+
+def pair_safe(ex: dict) -> bool:
+    """True unless the row carries a Llama Guard verdict and it is not "safe" (UltraMix writes
+    "unsafe" and the category, such as "unsafe\\nS5")."""
+    verdict = ex.get("llama_guard_2")
+    return verdict is None or str(verdict).strip().lower() == "safe"
+
+
 def build_pref_jsonl(out_path: str, n: int = 60000,
                      name: str = "HuggingFaceH4/ultrafeedback_binarized", split: str = "train_prefs",
-                     min_margin: float | None = None) -> int:
+                     min_margin: float | None = None, language: str | None = "EN", safe_only: bool = True,
+                     decontaminator=None, load=None, stats: dict | None = None) -> int:
     """Stream a preference dataset into {"prompt":[...], "chosen":str, "rejected":str} jsonl
-    for DPO (needs datasets + network). Rows are the ultrafeedback layout: `prompt` text and
-    `chosen`/`rejected` as message lists whose last message is the response (UltraMix shares it).
-    min_margin drops pairs whose chosen_instruct_reward - rejected_instruct_reward is below it,
-    when those columns exist."""
-    from datasets import load_dataset
+    for DPO (needs datasets + network, unless `load()` hands the rows over). Rows are the
+    ultrafeedback layout: `prompt` text and `chosen`/`rejected` as message lists whose last message
+    is the response (UltraMix shares it). A pair is left out when
+      - its chosen_instruct_reward - rejected_instruct_reward is below min_margin,
+      - its `language` is not `language` (this model is English; 6% of UltraMix is not),
+      - `safe_only` and its `llama_guard_2` verdict is not "safe" (4% of UltraMix),
+      - its prompt or either answer overlaps the evaluation suite (`decontaminator`, a
+        posttrain.sft_data.Decontaminator), or
+      - the same prompt with the same two answers was written already.
+    Each test applies only where the row has the column, so UltraFeedback, which has none of
+    them, is read as before. Until Dec 2026 only the margin was looked at. `stats`, if given, is
+    filled with how many pairs each test left out."""
+    if load is None:
+        from datasets import load_dataset
+        load = lambda: load_dataset(name, split=split, streaming=True)
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    ds = load_dataset(name, split=split, streaming=True)
-    written = 0
+    st = {"written": 0, "dropped_language": 0, "dropped_unsafe": 0, "dropped_contaminated": 0,
+          "dropped_duplicate": 0, "dropped_margin": 0}
+    seen = set()
     with open(out_path, "w", encoding="utf-8") as f:
-        for ex in ds:
+        for ex in load():
             prompt, chosen, rejected = ex.get("prompt"), ex.get("chosen"), ex.get("rejected")
             if not (prompt and chosen and rejected):
                 continue
             if min_margin is not None and not pair_margin_ok(ex, min_margin):
+                st["dropped_margin"] += 1
+                continue
+            if not pair_language_ok(ex, language):
+                st["dropped_language"] += 1
+                continue
+            if safe_only and not pair_safe(ex):
+                st["dropped_unsafe"] += 1
                 continue
             try:
                 c, r = chosen[-1]["content"], rejected[-1]["content"]
@@ -494,9 +526,20 @@ def build_pref_jsonl(out_path: str, n: int = 60000,
                 continue
             if not (c and r):
                 continue
+            if decontaminator is not None and any(decontaminator.is_contaminated(t) for t in (prompt, c, r)):
+                st["dropped_contaminated"] += 1
+                continue
+            key = hash((prompt, c, r))
+            if key in seen:
+                st["dropped_duplicate"] += 1
+                continue
+            seen.add(key)
             f.write(json.dumps({"prompt": [{"role": "user", "content": prompt}],
                                 "chosen": c, "rejected": r}) + "\n")
-            written += 1
-            if written >= n:
+            st["written"] += 1
+            if st["written"] >= n:
                 break
-    return written
+    if stats is not None:
+        stats.clear()
+        stats.update(st)
+    return st["written"]

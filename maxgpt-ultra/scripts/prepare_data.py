@@ -91,21 +91,27 @@ def build_posttrain(args, raw: dict) -> None:
     if decon.grams:
         print(f"[prepare] decontaminating SFT data against {decon.sources:,} eval examples (13-gram overlap)")
     print(f"[prepare] building SFT chat data ({pt.get('sft_source', 'ultrachat')}) -> {args.sft_out} ...", flush=True)
+    seen: set = set()               # every conversation written so far: nothing goes into the file twice
     if pt.get("sft_source", "ultrachat") == "smoltalk2":
-        counts = build_sft_jsonl_smoltalk2(args.sft_out, mix=pt.get("sft_mix") or None, decontaminator=decon)
+        counts = build_sft_jsonl_smoltalk2(args.sft_out, mix=pt.get("sft_mix") or None, decontaminator=decon, seen=seen)
         ns = sum(v for k, v in counts.items() if not k.startswith("_"))
-        print(f"[prepare]   dropped {counts['_dropped_contaminated']:,} conversations that overlap the eval suite")
+        print(f"[prepare]   {counts['_with_system']:,} got their system prompt back; dropped {counts['_dropped_contaminated']:,} "
+              f"that overlap the eval suite and {counts['_dropped_duplicate']:,} second copies")
     else:
         ns = build_sft_jsonl(args.sft_out, n=args.sft_examples)
     if pt.get("sft_extra_oasst"):   # ultra only: add OpenAssistant for casual / small-talk
-        print(f"[prepare] adding OpenAssistant (oasst1 + oasst2) on top of UltraChat ...", flush=True)
-        no = append_oasst_jsonl(args.sft_out)
-        ns += no
-        print(f"[prepare]   +{no:,} OASST conversations")
+        print(f"[prepare] adding OpenAssistant (oasst1 + oasst2, each tree once) ...", flush=True)
+        oa = append_oasst_jsonl(args.sft_out, decontaminator=decon, seen=seen)
+        ns += oa["written"]
+        print(f"[prepare]   +{oa['written']:,} OASST conversations; dropped {oa['dropped_contaminated']:,} that overlap the "
+              f"eval suite and {oa['dropped_duplicate']:,} second copies")
     src = PREF_SOURCES[pt.get("pref_source", "ultrafeedback")]
     print(f"[prepare] building DPO preference data ({pt.get('pref_source', 'ultrafeedback')}) -> {args.pref_out} ...", flush=True)
+    pstats: dict = {}
     npf = build_pref_jsonl(args.pref_out, n=int(pt.get("pref_examples", args.pref_examples)),
-                           name=src["name"], split=src["split"], min_margin=src["min_margin"])
+                           name=src["name"], split=src["split"], min_margin=src["min_margin"],
+                           decontaminator=decon, stats=pstats)
+    print(f"[prepare]   left out: " + ", ".join(f"{k[8:]} {v:,}" for k, v in pstats.items() if k.startswith("dropped_")))
     print(f"[prepare] sft={ns:,} rows, prefs={npf:,} rows")
 
 

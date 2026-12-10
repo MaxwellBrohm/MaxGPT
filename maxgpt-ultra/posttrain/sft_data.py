@@ -9,6 +9,7 @@ Examples are dicts: {"messages": [{"role": "system"|"user"|"assistant", "content
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -204,7 +205,10 @@ _ROLES = {"system", "user", "assistant"}
 
 def clean_messages(messages) -> list[dict] | None:
     """The conversation as [{role, content}] with only system/user/assistant turns, non-empty
-    content, ending in an assistant turn; None if it cannot be used."""
+    content, ending in an assistant turn; None if it cannot be used. Turns after the last reply
+    (a closing user line nobody answered) are cut off, since what stands before them is a whole
+    conversation: dropping the row for it threw away 256 of SmolTalk2's 2,260 small-talk
+    conversations (found Dec 2026)."""
     if not isinstance(messages, list):
         return None
     out = []
@@ -213,41 +217,81 @@ def clean_messages(messages) -> list[dict] | None:
         if role not in _ROLES or not isinstance(content, str) or not content.strip():
             return None
         out.append({"role": role, "content": content})
-    if not out or out[-1]["role"] != "assistant" or not any(m["role"] == "user" for m in out):
+    while out and out[-1]["role"] != "assistant":
+        out.pop()
+    if not out or not any(m["role"] == "user" for m in out):
         return None
     return out
 
 
+def system_of(ex: dict) -> str:
+    """A SmolTalk2 row's system prompt, or "" when it has none. The dataset keeps it beside the
+    conversation, in `chat_template_kwargs.custom_instructions`, not in `messages`."""
+    k = ex.get("chat_template_kwargs")
+    s = k.get("custom_instructions") if isinstance(k, dict) else None
+    return s.strip() if isinstance(s, str) and s.strip() else ""
+
+
+def with_system(msgs: list[dict], system: str) -> list[dict]:
+    """`msgs` with `system` as its first message, unless there is none to add or one is there."""
+    if system and msgs and msgs[0]["role"] != "system":
+        return [{"role": "system", "content": system}] + msgs
+    return msgs
+
+
+def conversation_key(messages: list[dict]) -> bytes:
+    """What makes two conversations the same one: every role and every word."""
+    flat = [[m.get("role"), m.get("content")] for m in messages]
+    return hashlib.md5(json.dumps(flat, ensure_ascii=False).encode("utf-8")).digest()
+
+
 def build_sft_jsonl_smoltalk2(out_path: str, mix: dict | None = None, seed: int = 0,
-                              decontaminator: Decontaminator | None = None, append: bool = False) -> dict:
+                              decontaminator: Decontaminator | None = None, append: bool = False,
+                              load=None, seen: set | None = None) -> dict:
     """Stream the chosen SmolTalk2 no-think subsets into a {"messages": [...]} jsonl (needs
-    datasets + network). Each subset is shuffled with a buffer before taking its count, rows are
-    cleaned by clean_messages, and rows overlapping the evaluation suite are dropped when a
-    Decontaminator is given. Returns {subset: written, ..., "_dropped_contaminated": n}."""
-    from datasets import load_dataset
-    import os as _os
+    datasets + network, unless `load(subset)` hands the rows over). Each subset is shuffled with a
+    buffer before taking its count. A row is cleaned by clean_messages and gets its system prompt
+    back as the first message (system_of: until Dec 2026 only `messages` was read, and 78,974 of
+    354,529 conversations were written without the instruction their replies follow). What would
+    be written is then dropped if it overlaps the evaluation suite (when a Decontaminator is
+    given) or is already in `seen`, the keys of every conversation written so far (pass the same
+    set on to append_oasst_jsonl). Returns {subset: written, ..., "_dropped_contaminated": n,
+    "_dropped_duplicate": n, "_with_system": n}."""
+    if load is None:
+        from datasets import load_dataset
+        load = lambda subset: load_dataset("HuggingFaceTB/smoltalk2", "SFT", split=subset, streaming=True)
     mix = dict(mix or SMOLTALK2_MIX)
-    _os.makedirs(_os.path.dirname(out_path) or ".", exist_ok=True)
-    counts, dropped = {}, 0
+    seen = set() if seen is None else seen
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    counts, dropped, dup, with_sys = {}, 0, 0, 0
     with open(out_path, "a" if append else "w", encoding="utf-8") as f:
         for subset, n in mix.items():
-            ds = load_dataset("HuggingFaceTB/smoltalk2", "SFT", split=subset, streaming=True)
-            ds = ds.shuffle(seed=seed, buffer_size=10_000)
-            written = 0
+            ds = load(subset).shuffle(seed=seed, buffer_size=10_000)
+            written = sys_here = 0
             for ex in ds:
-                msgs = clean_messages(ex.get("messages"))
-                if msgs is None:
+                base = clean_messages(ex.get("messages"))
+                if base is None:
                     continue
+                msgs = with_system(base, system_of(ex))
                 if decontaminator is not None and decontaminator.conversation_contaminated(msgs):
                     dropped += 1
                     continue
+                key = conversation_key(msgs)
+                if key in seen:
+                    dup += 1
+                    continue
+                seen.add(key)
                 f.write(json.dumps({"messages": msgs}, ensure_ascii=False) + "\n")
                 written += 1
+                sys_here += len(msgs) != len(base)
                 if written >= n:
                     break
             counts[subset] = written
-            print(f"[sft] {subset}: {written:,} conversations", flush=True)
+            with_sys += sys_here
+            print(f"[sft] {subset}: {written:,} conversations, {sys_here:,} with a system prompt put back", flush=True)
     counts["_dropped_contaminated"] = dropped
+    counts["_dropped_duplicate"] = dup
+    counts["_with_system"] = with_sys
     return counts
 
 
@@ -301,12 +345,16 @@ def _oasst_threads(rows, lang: str = "en") -> list[dict]:
 
     OASST rows are tree nodes (message_id / parent_id / role / text / rank). We index
     them, then from each English prompter root we walk down, always taking the best-ranked
-    reply at each step, building [user, assistant, user, ...] threads. Pure function (takes
-    a list of row dicts) so it's testable without the network."""
+    reply at each step, building [user, assistant, user, ...] threads. Deleted messages and
+    messages that failed review (`review_result` False; None means never reviewed, kept) are
+    left out with everything below them. Pure function (takes a list of row dicts) so it's
+    testable without the network."""
     nodes, children = {}, {}
     for r in rows:
         if r.get("deleted"):
             continue
+        if r.get("review_result") is False:      # its reviewers rejected it (spam, wrong, not a reply): the
+            continue                             # walk below then takes the next-best reply, or stops
         if lang and r.get("lang") != lang:
             continue
         mid = r.get("message_id")
@@ -339,21 +387,50 @@ def _oasst_threads(rows, lang: str = "en") -> list[dict]:
     return threads
 
 
+def merge_oasst_rows(*releases) -> list[dict]:
+    """One row per message_id over several releases of OpenAssistant; where a message is in more
+    than one, the LAST release given counts (it may have been deleted since). oasst2 holds 9,344 of
+    oasst1's 9,846 trees again (80,203 of its 84,437 messages, Dec 2026), so reading the two one
+    after the other wrote those conversations twice: 3,303 second copies among 8,607."""
+    by_id: dict = {}
+    for rows in releases:
+        for r in rows:
+            mid = r.get("message_id")
+            if mid:
+                by_id[mid] = r
+    return list(by_id.values())
+
+
 def append_oasst_jsonl(out_path: str, names=("OpenAssistant/oasst1", "OpenAssistant/oasst2"),
-                       lang: str = "en") -> int:
-    """APPEND OpenAssistant conversations onto an existing SFT jsonl (adds the casual,
-    varied chat that UltraChat lacks). OASST is small, so we take all English threads
-    (PC; needs `datasets`). Returns how many threads were appended."""
-    from datasets import load_dataset
-    written = 0
-    with open(out_path, "a", encoding="utf-8") as f:
+                       lang: str = "en", decontaminator: Decontaminator | None = None,
+                       seen: set | None = None, releases: list | None = None) -> dict:
+    """APPEND OpenAssistant conversations onto an existing SFT jsonl (adds the casual, varied,
+    human-written chat). OASST is small, so every English thread is taken: the releases named are
+    merged into one set of trees first (merge_oasst_rows), threads overlapping the evaluation suite
+    are dropped when a Decontaminator is given, and so is a thread whose key is already in `seen`
+    (the set build_sft_jsonl_smoltalk2 filled). Needs `datasets` + network unless `releases`, a
+    list of row lists, is handed over. Returns {"written", "dropped_contaminated",
+    "dropped_duplicate"}."""
+    if releases is None:
+        from datasets import load_dataset
+        releases = []
         for name in names:
             try:
-                ds = load_dataset(name, split="train")
+                releases.append(list(load_dataset(name, split="train")))
             except Exception as e:
                 print(f"[sft] WARNING: could not load {name}: {type(e).__name__}: {e}")
+    seen = set() if seen is None else seen
+    rep = {"written": 0, "dropped_contaminated": 0, "dropped_duplicate": 0}
+    with open(out_path, "a", encoding="utf-8") as f:
+        for t in _oasst_threads(merge_oasst_rows(*releases), lang):
+            if decontaminator is not None and decontaminator.conversation_contaminated(t["messages"]):
+                rep["dropped_contaminated"] += 1
                 continue
-            for t in _oasst_threads(list(ds), lang):
-                f.write(json.dumps(t) + "\n")
-                written += 1
-    return written
+            key = conversation_key(t["messages"])
+            if key in seen:
+                rep["dropped_duplicate"] += 1
+                continue
+            seen.add(key)
+            f.write(json.dumps(t, ensure_ascii=False) + "\n")
+            rep["written"] += 1
+    return rep
