@@ -26,7 +26,7 @@ from model import ModelConfig, load_yaml
 from tokenizer.tokenizer import train_tokenizer, UltraTokenizer
 from data.prepare import (tokenize_to_shards, stream_mixed, source_name, apply_continuation, short_downloads,
                           MIXES, PRETRAIN_MIX)
-from posttrain.sft_data import build_sft_jsonl, build_sft_jsonl_smoltalk2, append_oasst_jsonl, Decontaminator
+from posttrain.sft_data import build_sft_jsonl, build_sft_jsonl_smoltalk2, append_oasst_jsonl, Decontaminator, shuffle_jsonl
 from posttrain.dpo import build_pref_jsonl, PREF_SOURCES
 
 SMOKE_DOCS = [
@@ -105,6 +105,7 @@ def build_posttrain(args, raw: dict) -> None:
         ns += oa["written"]
         print(f"[prepare]   +{oa['written']:,} OASST conversations; dropped {oa['dropped_contaminated']:,} that overlap the "
               f"eval suite and {oa['dropped_duplicate']:,} second copies")
+    shuffle_jsonl(args.sft_out)     # written one source after the other; what reads it line by line gets a mix
     src = PREF_SOURCES[pt.get("pref_source", "ultrafeedback")]
     print(f"[prepare] building DPO preference data ({pt.get('pref_source', 'ultrafeedback')}) -> {args.pref_out} ...", flush=True)
     pstats: dict = {}
@@ -112,7 +113,8 @@ def build_posttrain(args, raw: dict) -> None:
                            name=src["name"], split=src["split"], min_margin=src["min_margin"],
                            decontaminator=decon, stats=pstats)
     print(f"[prepare]   left out: " + ", ".join(f"{k[8:]} {v:,}" for k, v in pstats.items() if k.startswith("dropped_")))
-    print(f"[prepare] sft={ns:,} rows, prefs={npf:,} rows")
+    shuffle_jsonl(args.pref_out)
+    print(f"[prepare] sft={ns:,} rows, prefs={npf:,} rows, both files in a mixed order")
 
 
 def _leave() -> None:

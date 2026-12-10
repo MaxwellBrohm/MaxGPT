@@ -169,6 +169,94 @@ def main() -> None:
     assert n_all == 11, n_all                                         # with every filter off, all but the repeated pair
     print("  ok")
 
+    print("[8] training reads the conversations mixed, not one source after the other")
+    blocks = [{"messages": [U(f"a{i}"), A()]} for i in range(500)] + [{"messages": [U(f"b{i}"), A()]} for i in range(500)]
+    kind = lambda ex: ex["messages"][0]["content"][0]
+    mixed = SD.shuffled(blocks, 0)
+    assert mixed is not blocks and [kind(e) for e in blocks[:500]] == ["a"] * 500, "the list handed over is left as it was"
+    assert sorted(e["messages"][0]["content"] for e in mixed) == sorted(e["messages"][0]["content"] for e in blocks)
+    for start in (0, 300, 600, 900):                                   # no stretch of 100 is all one source
+        share = sum(kind(e) == "a" for e in mixed[start:start + 100])
+        assert 25 <= share <= 75, (start, share)
+    assert SD.shuffled(blocks, 0) == mixed and SD.shuffled(blocks, 1) != mixed, "one seed, one order"
+    assert SD.shuffled(blocks, None) == blocks, "no seed: the order of the file"
+    print("  ok")
+
+    print("[9] a run keeps the order it started with: asked once, written down, read back when it resumes")
+    run = os.path.join(d, "run_new")
+    assert SD.data_order(run, asked=0, has_checkpoint=False) == 0
+    assert read(os.path.join(run, "data_order.json"))[0]["shuffle_seed"] == 0
+    assert SD.data_order(run, asked=None, has_checkpoint=True) == 0, "what the run wrote down wins over what is asked later"
+    old_run = os.path.join(d, "run_old")                               # started before there was a mixed order
+    os.makedirs(old_run)
+    assert SD.data_order(old_run, asked=0, has_checkpoint=True) is None, "a run with checkpoints and no record read the file in order"
+    assert SD.data_order(old_run, asked=0, has_checkpoint=False) is None, "and that is written down too"
+    plain = os.path.join(d, "run_plain")
+    assert SD.data_order(plain, asked=None, has_checkpoint=False) is None
+    assert SD.data_order(plain, asked=5, has_checkpoint=False) is None
+    from scripts.sft import load_examples
+    with open(os.path.join(d, "blocks.jsonl"), "w", encoding="utf-8") as f:
+        for e in blocks:
+            f.write(json.dumps(e) + "\n")
+    ex, order = load_examples(os.path.join(d, "blocks.jsonl"), os.path.join(d, "tune_a"), 0)
+    assert order == 0 and ex == mixed, "the tuning script reads the mix by default"
+    ex, order = load_examples(os.path.join(d, "blocks.jsonl"), os.path.join(d, "tune_b"), -1)
+    assert order is None and ex == blocks, "a negative seed asks for the file's order"
+    ex, order = load_examples(os.path.join(d, "blocks.jsonl"), os.path.join(d, "tune_a"), -1)
+    assert order == 0 and ex == mixed, "a run that started mixed stays mixed"
+    os.makedirs(os.path.join(d, "tune_c", "checkpoints"))
+    open(os.path.join(d, "tune_c", "checkpoints", "latest.json"), "w").write("{}")
+    ex, order = load_examples(os.path.join(d, "blocks.jsonl"), os.path.join(d, "tune_c"), 0)
+    assert order is None and ex == blocks, "a run from before the change resumes in the file's order"
+    ex, order = load_examples(os.path.join(d, "blocks.jsonl"), os.path.join(d, "tune_d"), 7, write=False)
+    assert order == 7 and not os.path.exists(os.path.join(d, "tune_d"))
+    quiet = os.path.join(d, "run_quiet")                               # the other cards' processes decide the same and write nothing
+    assert SD.data_order(quiet, asked=3, has_checkpoint=False, write=False) == 3 and not os.path.exists(quiet)
+    print("  ok")
+
+    print("[10] the files the build writes are mixed too (the last stretch of pretraining reads the chat file line by line)")
+    path = os.path.join(d, "ordered.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        for e in blocks:
+            f.write(json.dumps(e) + "\n")
+    assert SD.shuffle_jsonl(path, 0) == 1000
+    after = read(path)
+    assert sorted(json.dumps(e) for e in after) == sorted(json.dumps(e) for e in blocks) and after != blocks
+    assert 25 <= sum(kind(e) == "a" for e in after[:100]) <= 75
+    assert os.listdir(d).count("ordered.jsonl") == 1 and not [n for n in os.listdir(d) if n.startswith("ordered.jsonl.")]
+    import argparse
+    import scripts.prepare_data as PREP
+    real = (PREP.build_sft_jsonl_smoltalk2, PREP.append_oasst_jsonl, PREP.build_pref_jsonl)
+    def fake_sft(out_path, mix=None, decontaminator=None, seen=None):
+        with open(out_path, "w", encoding="utf-8") as f:
+            for e in blocks:
+                f.write(json.dumps(e) + "\n")
+        return {"s": 1000, "_dropped_contaminated": 0, "_dropped_duplicate": 0, "_with_system": 0}
+    def fake_oasst(out_path, decontaminator=None, seen=None):
+        with open(out_path, "a", encoding="utf-8") as f:
+            for i in range(200):
+                f.write(json.dumps({"messages": [U(f"c{i}"), A()]}) + "\n")
+        return {"written": 200, "dropped_contaminated": 0, "dropped_duplicate": 0}
+    def fake_pref(out_path, n=0, name=None, split=None, min_margin=None, decontaminator=None, stats=None):
+        with open(out_path, "w", encoding="utf-8") as f:
+            for e in blocks:
+                f.write(json.dumps({"prompt": e["messages"][:1], "chosen": "y", "rejected": "n"}) + "\n")
+        return 1000
+    PREP.build_sft_jsonl_smoltalk2, PREP.append_oasst_jsonl, PREP.build_pref_jsonl = fake_sft, fake_oasst, fake_pref
+    try:
+        args = argparse.Namespace(smoke=False, sft_out=os.path.join(d, "b_sft.jsonl"), pref_out=os.path.join(d, "b_prefs.jsonl"),
+                                  sft_examples=10, pref_examples=10)
+        PREP.build_posttrain(args, {"posttrain": {"sft_source": "smoltalk2", "sft_extra_oasst": True, "pref_source": "ultramix",
+                                                  "decontaminate_against": os.path.join(d, "no_bench")}})
+    finally:
+        PREP.build_sft_jsonl_smoltalk2, PREP.append_oasst_jsonl, PREP.build_pref_jsonl = real
+    bs, bp = read(args.sft_out), read(args.pref_out)
+    assert len(bs) == 1200 and len(bp) == 1000
+    first = [kind(e) for e in bs[:120]]
+    assert first.count("a") >= 20 and first.count("b") >= 20 and first.count("c") >= 5, first.count("c")
+    assert 25 <= sum(e["prompt"][0]["content"][0] == "a" for e in bp[:100]) <= 75
+    print("  ok")
+
     print("=" * 72)
     print("ALL CHAT-DATA CHECKS PASSED")
     print("=" * 72)

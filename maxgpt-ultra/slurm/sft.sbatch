@@ -15,7 +15,9 @@
 #     MAXGPT_SFT_LR=2e-4 MAXGPT_SFT_DECAY=0.5 MAXGPT_SFT_SHAPE=linear sbatch -A <allocation> slurm/sft.sbatch
 # Settings (environment): MAXGPT_SFT_INIT (required), MAXGPT_SFT_OUT (runs/sft), MAXGPT_SFT_LR (2e-5),
 # MAXGPT_SFT_EPOCHS (2), MAXGPT_SFT_WARMUP (0.03), MAXGPT_SFT_DECAY (0.1), MAXGPT_SFT_SHAPE (cosine),
-# MAXGPT_SFT_DATA (data/sft.jsonl), MAXGPT_REPLAY (the training shards), MAXGPT_GPUS (4).
+# MAXGPT_SFT_DATA (data/sft.jsonl), MAXGPT_REPLAY (the training shards), MAXGPT_GPUS (4),
+# MAXGPT_SFT_SHUFFLE (0: the seed of the mixed order the conversations are read in; -1 reads the file in
+# its own order, one source after the other, as every run before 10 Dec 2026 did).
 # A base that was already decayed wants the defaults. A base from the constant-rate stretch wants a
 # rate near the pretraining peak and a long decay (ACES.md gives the values and their sources).
 
@@ -42,7 +44,8 @@ say "base $INIT -> $OUT; lr ${MAXGPT_SFT_LR:-2e-5}, epochs ${MAXGPT_SFT_EPOCHS:-
 $LAUNCH scripts/sft.py --config "$CONFIG" --init "$INIT" --tokenizer tokenizer/maxgpt-ultra.tokenizer.json \
     --data "$SFT_DATA" --replay-shards "${MAXGPT_REPLAY:-$DATA/shards_train}" --out "$OUT" --stop-file "$STOP" \
     --lr "${MAXGPT_SFT_LR:-2e-5}" --epochs "${MAXGPT_SFT_EPOCHS:-2}" --warmup-frac "${MAXGPT_SFT_WARMUP:-0.03}" \
-    --decay-frac "${MAXGPT_SFT_DECAY:-0.1}" --decay-shape "${MAXGPT_SFT_SHAPE:-cosine}" &
+    --decay-frac "${MAXGPT_SFT_DECAY:-0.1}" --decay-shape "${MAXGPT_SFT_SHAPE:-cosine}" \
+    --shuffle-seed "${MAXGPT_SFT_SHUFFLE:-0}" &
 PID=$!
 RC=0
 while :; do wait "$PID"; RC=$?; kill -0 "$PID" 2>/dev/null || break; done

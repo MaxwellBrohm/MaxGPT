@@ -235,6 +235,11 @@ def main() -> None:
     o11 = run11("--out", _os.path.join(d11, "a"))
     assert "micro_batch=2/gpu grad_accum=16 total" in o11, f"a config whose cards hold 2 windows must give 2 x 16:\n{o11[-900:]}"
     assert "[sft] device=cpu " in o11 and "done at step 2" in o11, o11[-900:]
+    assert f"[sft] {len(EXAMPLES):,} conversations read in a mixed order (seed 0)" in o11, o11[-900:]
+    with open(_os.path.join(d11, "a", "data_order.json")) as f:
+        assert _json.load(f) == {"shuffle_seed": 0}, "the run writes down the order it reads its data in"
+    assert "in a mixed order (seed 0)" in run11("--out", _os.path.join(d11, "a"), "--shuffle-seed", "-1"), "a resumed run keeps its order"
+    assert "read in the file's order" in run11("--out", _os.path.join(d11, "c"), "--shuffle-seed", "-1")
     o11b = run11("--out", _os.path.join(d11, "b"), "--micro-batch", "4", "--grad-accum", "2")
     assert "micro_batch=4/gpu grad_accum=2 total" in o11b, f"what the command line names wins:\n{o11b[-900:]}"
     print("  two steps through scripts/sft.py: 2 windows x 16 from the config, 4 x 2 when named, on the CPU here ✓")

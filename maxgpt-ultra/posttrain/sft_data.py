@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 
 import numpy as np
@@ -89,6 +90,55 @@ class SFTDataset:
     def load_state_dict(self, s: dict) -> None:
         self.pos = int(s.get("pos", 0)) % self.n
         self.epoch = int(s.get("epoch", 0))
+
+
+def shuffled(examples: list, seed: int | None = 0) -> list:
+    """A copy of `examples` in a fixed mixed order; with no seed, in the order given.
+
+    SFTDataset reads its examples front to back and the chat file is written one source after the
+    other, so until Dec 2026 every tuning run saw 120,000 conversations of one kind, then 60,000 of
+    the next, and ended each pass on tables and OpenAssistant: the loss curve moved in steps from
+    one source to the next, which is how it was noticed. One order for all passes."""
+    out = list(examples)
+    if seed is not None:
+        random.Random(seed).shuffle(out)
+    return out
+
+
+def data_order(out_dir: str, asked: int | None, has_checkpoint: bool, write: bool = True) -> int | None:
+    """The order a tuning run reads its data in: a shuffle seed, or None for the file's order.
+
+    A run that stops and resumes continues at a position in its token stream, so it must keep the
+    order it started with. The first call for a run writes the order into <out_dir>/data_order.json
+    and every later call reads it back, whatever is asked then. A run that already has checkpoints
+    and no such file started before there was a mixed order: the file's order. `write=False` for
+    the other cards' processes, which decide the same and leave the writing to the first."""
+    path = os.path.join(out_dir, "data_order.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("shuffle_seed")
+    seed = None if has_checkpoint else asked
+    if write:
+        os.makedirs(out_dir, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"shuffle_seed": seed}) + "\n")
+        os.replace(tmp, path)
+    return seed
+
+
+def shuffle_jsonl(path: str, seed: int = 0) -> int:
+    """Rewrite a jsonl file with its lines in a fixed mixed order; returns how many. The builders
+    write one source after the other, and what reads the file line by line (the chat share of the
+    last stretch of pretraining, the preference tuning) would see them in that order."""
+    with open(path, encoding="utf-8") as f:
+        lines = [line if line.endswith("\n") else line + "\n" for line in f if line.strip()]
+    random.Random(seed).shuffle(lines)
+    tmp = path + ".shuffling"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    os.replace(tmp, path)
+    return len(lines)
 
 
 class ReplayBlend:

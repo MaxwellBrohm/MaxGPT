@@ -20,7 +20,7 @@ import torch
 
 from model import ModelConfig, MaxGPTUltra
 from tokenizer.tokenizer import UltraTokenizer
-from posttrain.sft_data import SFTDataset, ReplayBlend, load_chat_jsonl
+from posttrain.sft_data import SFTDataset, ReplayBlend, load_chat_jsonl, shuffled, data_order
 from data.loader import PackedShardDataset
 from model import load_yaml
 from train.trainer import Trainer
@@ -67,6 +67,15 @@ def sft_batch(micro_batch, grad_accum, pretrain_cfg: dict) -> tuple[int, int]:
     return mb, ga
 
 
+def load_examples(data: str, out: str, shuffle_seed: int, write: bool = True) -> tuple[list, int | None]:
+    """The chat data in the order this run reads it, and that order (a seed, or None for the file's
+    own). Mixed unless a negative seed asks for the file's order; a run that has started keeps the
+    order it started with (posttrain.sft_data.data_order)."""
+    order = data_order(out, None if shuffle_seed < 0 else shuffle_seed,
+                       has_checkpoint=os.path.exists(os.path.join(out, "checkpoints", "latest.json")), write=write)
+    return shuffled(load_chat_jsonl(data), order), order
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -86,6 +95,10 @@ def main() -> None:
     ap.add_argument("--replay-shards", default=None, help="pretraining shard dir to replay into SFT batches (data/shards_train)")
     ap.add_argument("--replay-frac", type=float, default=0.10, help="share of every batch that is replayed pretraining windows")
     ap.add_argument("--no-doc-mask", action="store_true", help="let packed conversations attend into each other (the old behaviour)")
+    ap.add_argument("--shuffle-seed", type=int, default=0,
+                    help="read the conversations in a mixed order fixed by this seed (negative: in the file's order, "
+                         "one source after the other, as every run before 10 Dec 2026 did). A run that resumes keeps "
+                         "the order it started with (<out>/data_order.json)")
     ap.add_argument("--warmup-frac", type=float, default=0.03, help="share of the steps spent warming up")
     ap.add_argument("--decay-frac", type=float, default=0.1,
                     help="share of the steps spent decaying to zero at the end. 0.1 suits a base that was already decayed; "
@@ -100,7 +113,10 @@ def main() -> None:
     torch.manual_seed(0)
 
     tok = UltraTokenizer(args.tokenizer)
-    examples = load_chat_jsonl(args.data)
+    examples, order = load_examples(args.data, args.out, args.shuffle_seed, write=D.is_main())
+    if D.is_main():
+        print(f"[sft] {len(examples):,} conversations read " +
+              ("in the file's order" if order is None else f"in a mixed order (seed {order})"), flush=True)
     ds = SFTDataset(examples, tok, mcfg.seq_len)
     if args.replay_shards and args.replay_frac > 0:   # 10% pretraining windows in every batch (report 3.1)
         ds = ReplayBlend(ds, PackedShardDataset(args.replay_shards, mcfg.seq_len), frac=args.replay_frac)
