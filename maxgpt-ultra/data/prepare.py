@@ -131,6 +131,21 @@ def apply_continuation(specs: list, rows_by_source: dict) -> list:
     return out
 
 
+def with_chat_file(specs: list, path: str) -> list:
+    """Copies of `specs` where the chat source (the local jsonl rendered as ChatML) reads `path`
+    instead, so a rebuilt or cleaned chat file goes into a mix without editing the mix. Its name,
+    share and passes stay, so the build's report compares with an earlier build's. ValueError when
+    the mix does not have exactly one such source, or the file is not there."""
+    hits = [i for i, s in enumerate(specs) if s.get("local") and s.get("render") == "chatml"]
+    if len(hits) != 1:
+        raise ValueError(f"the mix has {len(hits)} chat sources; a chat file can stand in for exactly one")
+    if not os.path.isfile(path):
+        raise ValueError(f"no chat file at {path}")
+    out = [dict(s) for s in specs]
+    out[hits[0]]["local"] = path
+    return out
+
+
 def source_name(spec: dict) -> str:
     """The name a source is tagged with in the stream and in meta.json's by_source: label, else the
     HF config name, else the dataset path, else the local file. One definition, used by the mixer

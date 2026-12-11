@@ -589,6 +589,45 @@ def main() -> None:
     assert r17d.returncode == 0 and "sft=" not in r17d.stdout, r17d.stdout[-800:]
     print(f"  chat rows {rows17[0]}, preference rows {rows17[1]}; no tokenizer, no shards; the full run still builds all four ✓")
 
+    print("\n[18] --chat-file: the mix's chat source reads another file, and nothing else about the mix changes")
+    import argparse
+    import scripts.prepare_data as PREP
+    c18 = SHARDS + "_chat_clean.jsonl"
+    with open(c18, "w", encoding="utf-8") as f:
+        for i in range(5):
+            f.write(_json.dumps({"messages": [{"role": "user", "content": f"clean{i}"}, {"role": "assistant", "content": f"ok{i}"}]}) + "\n")
+    before18 = _json.dumps(DP.ANNEAL_MIX, sort_keys=True)
+    m18 = DP.with_chat_file(DP.ANNEAL_MIX, c18)
+    assert _json.dumps(DP.ANNEAL_MIX, sort_keys=True) == before18, "the mix itself must not change"
+    chat18 = [x for x in m18 if x.get("local")]
+    old18 = [x for x in DP.ANNEAL_MIX if x.get("local")]
+    assert len(chat18) == 1 and len(old18) == 1 and chat18[0]["local"] == c18 and old18[0]["local"] == "data/sft.jsonl"
+    assert {k: v for k, v in chat18[0].items() if k != "local"} == {k: v for k, v in old18[0].items() if k != "local"}, \
+        "its name, share, passes and rendering stay"
+    assert [x for x in m18 if not x.get("local")] == [x for x in DP.ANNEAL_MIX if not x.get("local")], "no other source changes"
+    assert [DP.source_name(x) for x in m18] == [DP.source_name(x) for x in DP.ANNEAL_MIX], "same sources in the same order"
+    got18 = [t for t, _ in MixedStream(chat18, seed=0)]
+    assert len(got18) == 5 * old18[0]["epochs"] and all("clean" in t and IM_START in t for t in got18), got18[:2]
+    for mix, path, why in ((DP.PRETRAIN_MIX, c18, "a mix without a chat source"), (DP.ANNEAL_MIX, c18 + ".missing", "a file that is not there"),
+                           (DP.ANNEAL_MIX + old18, c18, "a mix with two chat sources")):
+        try:
+            DP.with_chat_file(mix, path)
+        except ValueError:
+            continue
+        raise AssertionError(f"{why} must be refused")
+    notes18 = {"local": "notes.jsonl", "name": "notes", "text_field": "text", "weight": 0.0}       # a local source that is not chat
+    assert [x["local"] for x in DP.with_chat_file([notes18] + DP.ANNEAL_MIX, c18) if x.get("local")] == ["notes.jsonl", c18]
+    meta18 = SHARDS + "_meta18.json"
+    with open(meta18, "w", encoding="utf-8") as f:
+        _json.dump({"rows_by_source": {"stack-edu-code": 7, "finewiki-en": 9}}, f)
+    r18 = PREP.resolve_mix(argparse.Namespace(mix="anneal", continue_from=meta18, chat_file=c18))
+    assert [x["local"] for x in r18 if x.get("local")] == [c18], "the build reads the file named"
+    assert {DP.source_name(x): x.get("skip") for x in r18 if x.get("after")} == {"stack-edu-code": 7, "finewiki-en": 9}, \
+        "and still continues after the earlier build's rows"
+    r18b = PREP.resolve_mix(argparse.Namespace(mix="anneal", continue_from=None, chat_file=None))
+    assert r18b == DP.ANNEAL_MIX, "without the option the mix is the plain one"
+    print("  one source repointed, four passes over the new file, bad calls refused, the build's mix carries it ✓")
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)

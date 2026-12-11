@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) 
 from model import ModelConfig, load_yaml
 from tokenizer.tokenizer import train_tokenizer, UltraTokenizer
 from data.prepare import (tokenize_to_shards, stream_mixed, source_name, apply_continuation, short_downloads,
-                          MIXES, PRETRAIN_MIX)
+                          with_chat_file, MIXES, PRETRAIN_MIX)
 from posttrain.sft_data import build_sft_jsonl, build_sft_jsonl_smoltalk2, append_oasst_jsonl, Decontaminator, shuffle_jsonl
 from posttrain.dpo import build_pref_jsonl, PREF_SOURCES
 
@@ -75,6 +75,19 @@ def _counting(it, label, every=50_000):
             print(f"[prepare] {label}: {n:,} docs ({n / max(time.time() - t0, 1e-6):,.0f}/s)", flush=True)
         yield x
     print(f"[prepare] {label}: done, {n:,} docs", flush=True)
+
+
+def resolve_mix(args) -> list:
+    """The source mix this build reads: MIXES[--mix], continued after an earlier build's rows
+    (--continue-from), with its chat source reading --chat-file when one is named."""
+    mix = MIXES[args.mix]
+    if args.continue_from:
+        with open(args.continue_from, encoding="utf-8") as f:
+            mix = apply_continuation(mix, json.load(f).get("rows_by_source", {}))
+    if args.chat_file:
+        mix = with_chat_file(mix, args.chat_file)
+        print(f"[prepare] the mix's chat source reads {args.chat_file}", flush=True)
+    return mix
 
 
 def _by_reason(d: dict) -> str:
@@ -159,13 +172,16 @@ def main() -> None:
                          "a source not found there is streamed from the hub")
     ap.add_argument("--continue-from", default=None,
                     help="meta.json of an earlier build: sources with `after` skip the rows that build consumed")
+    ap.add_argument("--chat-file", default=None,
+                    help="read this chat jsonl in place of the mix's own chat source (data/sft.jsonl in the anneal mix): "
+                         "a cleaned or rebuilt chat file, without editing the mix")
     ap.add_argument("--allow-missing-sources", action="store_true",
                     help="skip a source that cannot be opened instead of stopping (the mix then differs from the plan)")
     args = ap.parse_args()
-    MIX = MIXES[args.mix]
-    if args.continue_from:
-        with open(args.continue_from, encoding="utf-8") as f:
-            MIX = apply_continuation(MIX, json.load(f).get("rows_by_source", {}))
+    try:
+        MIX = resolve_mix(args)
+    except ValueError as e:
+        raise SystemExit(f"[prepare] --chat-file: {e}")
     TOK_MIX = MIX if args.mix.startswith("pretrain") else PRETRAIN_MIX   # the tokenizer is trained on a pretraining mix
     stream_kw = {"sources_root": args.sources_root, "strict": not args.allow_missing_sources}
 
