@@ -77,6 +77,11 @@ def _counting(it, label, every=50_000):
     print(f"[prepare] {label}: done, {n:,} docs", flush=True)
 
 
+def _by_reason(d: dict) -> str:
+    """{"reason": n} as "reason n, reason n", or "none"."""
+    return ", ".join(f"{k} {v:,}" for k, v in d.items()) or "none"
+
+
 def build_posttrain(args, raw: dict) -> None:
     """Step 3: the SFT chat data and the DPO preference data. Needs neither the tokenizer nor the shards."""
     if args.smoke:
@@ -96,7 +101,8 @@ def build_posttrain(args, raw: dict) -> None:
         counts = build_sft_jsonl_smoltalk2(args.sft_out, mix=pt.get("sft_mix") or None, decontaminator=decon, seen=seen)
         ns = sum(v for k, v in counts.items() if not k.startswith("_"))
         print(f"[prepare]   {counts['_with_system']:,} got their system prompt back; dropped {counts['_dropped_contaminated']:,} "
-              f"that overlap the eval suite and {counts['_dropped_duplicate']:,} second copies")
+              f"that overlap the eval suite and {counts['_dropped_duplicate']:,} second copies; "
+              f"left out as flawed: {_by_reason(counts['_dropped_flawed'])}")
     else:
         ns = build_sft_jsonl(args.sft_out, n=args.sft_examples)
     if pt.get("sft_extra_oasst"):   # ultra only: add OpenAssistant for casual / small-talk
@@ -104,7 +110,7 @@ def build_posttrain(args, raw: dict) -> None:
         oa = append_oasst_jsonl(args.sft_out, decontaminator=decon, seen=seen)
         ns += oa["written"]
         print(f"[prepare]   +{oa['written']:,} OASST conversations; dropped {oa['dropped_contaminated']:,} that overlap the "
-              f"eval suite and {oa['dropped_duplicate']:,} second copies")
+              f"eval suite and {oa['dropped_duplicate']:,} second copies; left out as flawed: {_by_reason(oa['dropped_flawed'])}")
     shuffle_jsonl(args.sft_out)     # written one source after the other; what reads it line by line gets a mix
     src = PREF_SOURCES[pt.get("pref_source", "ultrafeedback")]
     print(f"[prepare] building DPO preference data ({pt.get('pref_source', 'ultrafeedback')}) -> {args.pref_out} ...", flush=True)

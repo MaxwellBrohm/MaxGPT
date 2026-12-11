@@ -534,6 +534,13 @@ all of it built and tested 2026-09-25, none of it run yet):
   measured up to 1.87x target-data efficiency when the target data was scarce in pretraining.
 - *Decontamination* (`Decontaminator`): 13-gram overlap against our own fixed eval suite
   (`data/bench`), because the datasets decontaminate against their eval sets, not ours.
+- *Flawed conversations* (`flawed`): left out of the chat data, counted by reason. Special-token
+  text: the tokenizer reads `</think>` or `<|im_start|>` inside a message as ONE special token, and
+  652 of 351,460 built conversations carried such text (628 a reasoning trace that leaked into a
+  "no-think" reply, the rest another model's template tags). Another assistant's identity: 170
+  conversations, nearly all OpenAssistant naming itself or answering "who are you" as itself. A
+  conversation with a system prompt of its own is exempt from the identity rules (a persona may
+  call itself what it likes), never from the special-token rule. Found by an audit in Dec 2026.
 - *Data*: SmolTalk2 no-think subsets (~350k conversations: magpie-ultra, OpenHermes, system
   chats, rewrite/summarize, Tulu persona instruction-following, science, math/code answers;
   no thinking traces, no 64k long-context, no tool calling, no multilingual) plus OpenAssistant;

@@ -274,6 +274,52 @@ def clean_messages(messages) -> list[dict] | None:
     return out
 
 
+# What makes a cleaned conversation unfit to learn from (found Dec 2026 in the built file: 822 of 351,460).
+#   Special-token text: the tokenizer reads "<|im_start|>" or "</think>" inside a message as ONE special
+#   token, so a reply that carries a leaked reasoning trace, or a row in another model's template
+#   ("<|python_tag|>", "<|eom_id|>"), teaches the model to write the tokens that frame a chat.
+_SPECIAL_TEXT = re.compile(r"<\|[A-Za-z_0-9]+\|>|</?think>")
+#   Another assistant by name. In any case ("Hi open assistant!"), but not Google's "open Assistant settings".
+_OTHER_AI = re.compile(r"(?i:\bopen[- ]?assistant\b)(?! settings)|\bLAION\b")
+_MAKERS = (r"OpenAI|Open AI|Anthropic|Google|DeepMind|Meta|Facebook|Microsoft|Hugging ?Face|Mistral|Alibaba|DeepSeek|"
+           r"IBM|Apple|Amazon|xAI|N[Vv][Ii][Dd][Ii][Aa]")
+_AI = r"(?:AI|artificial intelligence|language model|large language model|chatbot|assistant|virtual assistant|model)"
+#   A reply in the first person as another model, or as OpenAssistant without its name.
+_OTHER_MAKER = re.compile(
+    r"(?:\bI(?: am|'m|\u2019m| was| have been)\b|\b[Aa]s an? " + _AI + r"\b)[^.!?\n]{0,90}?"
+    r"\b(?:developed|created|trained|made|built|designed|programmed)\s+by\s+(?:the\s+)?(?:team\s+at\s+)?(?:" + _MAKERS + r")\b"
+    r"|\bI(?: am|'m|\u2019m)\s+(?:(?:ChatGPT|GPT-?3(?:\.5)?|GPT-?4|Bard|Gemini|LLaMA|SmolLM\w*)\b|Claude\b(?!\s+[A-Z]))"
+    r"|\bI(?: am|'m|\u2019m)\s+(?:an?\s+)?open[- ]source\b"
+    r"|\bopen[- ]source alternative to (?:ChatGPT|OpenAI)"
+    r"|\bI(?: am|'m|\u2019m)\b[^.!?\n]{0,80}\b(?:than|while|unlike) ChatGPT\b")
+#   A first message that only asks who or what the assistant is.
+_ASKS_IDENTITY = re.compile(
+    r"^\W*(?:(?:hi|hello|hey)\b[\s,!.]*)?(?:and |so |ok(?:ay)?,? |but )?(?:who are you|what are you|what(?:'s| is|s) your name|"
+    r"who (?:made|created|built|trained|developed|programmed|designed) you|who is your (?:creator|maker|developer)|"
+    r"are you (?:chatgpt|gpt-?\d?|an ai|a robot|a bot|human|a human|a real person|a person|a chatbot)|tell me about yourself|"
+    r"(?:can you |please )?introduce yourself|(?:what|which) (?:model|ai|llm) are you)[\s?.!]*(?:and why[\s?.!]*)?$", re.I)
+
+
+def flawed(messages: list[dict]) -> str | None:
+    """Why a cleaned conversation (system prompt already in place) is left out of the chat data, or None.
+    "special_token_text" holds under any system prompt. The other three are about who the assistant
+    says it is, so a conversation with a system prompt of its own is not judged by them (a persona may
+    call itself what it likes): "other_assistant_named", "other_identity_claimed", and
+    "identity_question_first", where the first message asks who the assistant is and the source's
+    answer, whatever it says, is not this model's."""
+    if any(_SPECIAL_TEXT.search(m["content"]) for m in messages):
+        return "special_token_text"
+    if messages[0]["role"] == "system":
+        return None
+    if any(_OTHER_AI.search(m["content"]) for m in messages):
+        return "other_assistant_named"
+    if any(m["role"] == "assistant" and _OTHER_MAKER.search(m["content"]) for m in messages):
+        return "other_identity_claimed"
+    if _ASKS_IDENTITY.match(messages[0]["content"]):
+        return "identity_question_first"
+    return None
+
+
 def system_of(ex: dict) -> str:
     """A SmolTalk2 row's system prompt, or "" when it has none. The dataset keeps it beside the
     conversation, in `chat_template_kwargs.custom_instructions`, not in `messages`."""
@@ -303,10 +349,11 @@ def build_sft_jsonl_smoltalk2(out_path: str, mix: dict | None = None, seed: int 
     buffer before taking its count. A row is cleaned by clean_messages and gets its system prompt
     back as the first message (system_of: until Dec 2026 only `messages` was read, and 78,974 of
     354,529 conversations were written without the instruction their replies follow). What would
-    be written is then dropped if it overlaps the evaluation suite (when a Decontaminator is
-    given) or is already in `seen`, the keys of every conversation written so far (pass the same
-    set on to append_oasst_jsonl). Returns {subset: written, ..., "_dropped_contaminated": n,
-    "_dropped_duplicate": n, "_with_system": n}."""
+    be written is then dropped if it is flawed (see flawed), overlaps the evaluation suite (when a
+    Decontaminator is given) or is already in `seen`, the keys of every conversation written so
+    far (pass the same set on to append_oasst_jsonl). Returns {subset: written, ...,
+    "_dropped_flawed": {reason: n}, "_dropped_contaminated": n, "_dropped_duplicate": n,
+    "_with_system": n}."""
     if load is None:
         from datasets import load_dataset
         load = lambda subset: load_dataset("HuggingFaceTB/smoltalk2", "SFT", split=subset, streaming=True)
@@ -314,6 +361,7 @@ def build_sft_jsonl_smoltalk2(out_path: str, mix: dict | None = None, seed: int 
     seen = set() if seen is None else seen
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     counts, dropped, dup, with_sys = {}, 0, 0, 0
+    bad: dict = {}
     with open(out_path, "a" if append else "w", encoding="utf-8") as f:
         for subset, n in mix.items():
             ds = load(subset).shuffle(seed=seed, buffer_size=10_000)
@@ -323,6 +371,10 @@ def build_sft_jsonl_smoltalk2(out_path: str, mix: dict | None = None, seed: int 
                 if base is None:
                     continue
                 msgs = with_system(base, system_of(ex))
+                why = flawed(msgs)
+                if why is not None:
+                    bad[why] = bad.get(why, 0) + 1
+                    continue
                 if decontaminator is not None and decontaminator.conversation_contaminated(msgs):
                     dropped += 1
                     continue
@@ -339,6 +391,7 @@ def build_sft_jsonl_smoltalk2(out_path: str, mix: dict | None = None, seed: int 
             counts[subset] = written
             with_sys += sys_here
             print(f"[sft] {subset}: {written:,} conversations, {sys_here:,} with a system prompt put back", flush=True)
+    counts["_dropped_flawed"] = bad
     counts["_dropped_contaminated"] = dropped
     counts["_dropped_duplicate"] = dup
     counts["_with_system"] = with_sys
@@ -456,11 +509,12 @@ def append_oasst_jsonl(out_path: str, names=("OpenAssistant/oasst1", "OpenAssist
                        seen: set | None = None, releases: list | None = None) -> dict:
     """APPEND OpenAssistant conversations onto an existing SFT jsonl (adds the casual, varied,
     human-written chat). OASST is small, so every English thread is taken: the releases named are
-    merged into one set of trees first (merge_oasst_rows), threads overlapping the evaluation suite
-    are dropped when a Decontaminator is given, and so is a thread whose key is already in `seen`
-    (the set build_sft_jsonl_smoltalk2 filled). Needs `datasets` + network unless `releases`, a
-    list of row lists, is handed over. Returns {"written", "dropped_contaminated",
-    "dropped_duplicate"}."""
+    merged into one set of trees first (merge_oasst_rows). A flawed thread is dropped (see flawed:
+    here mostly the ones where the assistant calls itself Open Assistant), threads overlapping the
+    evaluation suite are dropped when a Decontaminator is given, and so is a thread whose key is
+    already in `seen` (the set build_sft_jsonl_smoltalk2 filled). Needs `datasets` + network unless
+    `releases`, a list of row lists, is handed over. Returns {"written", "dropped_contaminated",
+    "dropped_duplicate", "dropped_flawed": {reason: n}}."""
     if releases is None:
         from datasets import load_dataset
         releases = []
@@ -470,9 +524,13 @@ def append_oasst_jsonl(out_path: str, names=("OpenAssistant/oasst1", "OpenAssist
             except Exception as e:
                 print(f"[sft] WARNING: could not load {name}: {type(e).__name__}: {e}")
     seen = set() if seen is None else seen
-    rep = {"written": 0, "dropped_contaminated": 0, "dropped_duplicate": 0}
+    rep = {"written": 0, "dropped_contaminated": 0, "dropped_duplicate": 0, "dropped_flawed": {}}
     with open(out_path, "a", encoding="utf-8") as f:
         for t in _oasst_threads(merge_oasst_rows(*releases), lang):
+            why = flawed(t["messages"])
+            if why is not None:
+                rep["dropped_flawed"][why] = rep["dropped_flawed"].get(why, 0) + 1
+                continue
             if decontaminator is not None and decontaminator.conversation_contaminated(t["messages"]):
                 rep["dropped_contaminated"] += 1
                 continue

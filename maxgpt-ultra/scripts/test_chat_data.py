@@ -2,11 +2,14 @@
 
 Each check is a fault that was in the data on the cluster until December 2026: system prompts left
 out, OpenAssistant written twice, conversations thrown away for a closing user line, replies that
-OpenAssistant's reviewers rejected, preference pairs in other languages or flagged unsafe, and
-sources that were never compared with the test suite.
+OpenAssistant's reviewers rejected, preference pairs in other languages or flagged unsafe,
+sources that were never compared with the test suite, and conversations that carry special-token
+text or speak as another assistant.
 
 Run from maxgpt-ultra/:  ../venv/bin/python scripts/test_chat_data.py
 """
+import contextlib
+import io
 import json
 import os
 import sys
@@ -137,7 +140,7 @@ def main() -> None:
     rep = SD.append_oasst_jsonl(out, decontaminator=Decon(), seen=seen, releases=[rows6[:4], rows6])
     added = [r["messages"] for r in read(out)[before:]]
     assert added == [[U("what is rain?"), A("water")], [U("same words"), A("twice")]], added
-    assert rep == {"written": 2, "dropped_contaminated": 1, "dropped_duplicate": 2}, rep
+    assert rep == {"written": 2, "dropped_contaminated": 1, "dropped_duplicate": 2, "dropped_flawed": {}}, rep
     print("  ok")
 
     print("[7] preference pairs: English and safe only, compared with the test suite, each prompt-and-answers once")
@@ -231,12 +234,14 @@ def main() -> None:
         with open(out_path, "w", encoding="utf-8") as f:
             for e in blocks:
                 f.write(json.dumps(e) + "\n")
-        return {"s": 1000, "_dropped_contaminated": 0, "_dropped_duplicate": 0, "_with_system": 0}
+        return {"s": 1000, "_dropped_contaminated": 0, "_dropped_duplicate": 0, "_with_system": 0,
+                "_dropped_flawed": {"special_token_text": 3}}
     def fake_oasst(out_path, decontaminator=None, seen=None):
         with open(out_path, "a", encoding="utf-8") as f:
             for i in range(200):
                 f.write(json.dumps({"messages": [U(f"c{i}"), A()]}) + "\n")
-        return {"written": 200, "dropped_contaminated": 0, "dropped_duplicate": 0}
+        return {"written": 200, "dropped_contaminated": 0, "dropped_duplicate": 0,
+                "dropped_flawed": {"other_assistant_named": 2, "identity_question_first": 1}}
     def fake_pref(out_path, n=0, name=None, split=None, min_margin=None, decontaminator=None, stats=None):
         with open(out_path, "w", encoding="utf-8") as f:
             for e in blocks:
@@ -246,15 +251,126 @@ def main() -> None:
     try:
         args = argparse.Namespace(smoke=False, sft_out=os.path.join(d, "b_sft.jsonl"), pref_out=os.path.join(d, "b_prefs.jsonl"),
                                   sft_examples=10, pref_examples=10)
-        PREP.build_posttrain(args, {"posttrain": {"sft_source": "smoltalk2", "sft_extra_oasst": True, "pref_source": "ultramix",
-                                                  "decontaminate_against": os.path.join(d, "no_bench")}})
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            PREP.build_posttrain(args, {"posttrain": {"sft_source": "smoltalk2", "sft_extra_oasst": True, "pref_source": "ultramix",
+                                                      "decontaminate_against": os.path.join(d, "no_bench")}})
     finally:
         PREP.build_sft_jsonl_smoltalk2, PREP.append_oasst_jsonl, PREP.build_pref_jsonl = real
+    said = said.getvalue()
+    assert "special_token_text 3" in said, said                    # the build says what it left out as flawed, by reason
+    assert "other_assistant_named 2, identity_question_first 1" in said, said
     bs, bp = read(args.sft_out), read(args.pref_out)
     assert len(bs) == 1200 and len(bp) == 1000
     first = [kind(e) for e in bs[:120]]
     assert first.count("a") >= 20 and first.count("b") >= 20 and first.count("c") >= 5, first.count("c")
     assert 25 <= sum(e["prompt"][0]["content"][0] == "a" for e in bp[:100]) <= 75
+    print("  ok")
+
+    print("[11] special-token text, and a reply that speaks as another assistant, make a conversation flawed")
+    def conv(*turns, system=None):
+        m = [{"role": "system", "content": system}] if system else []
+        return m + [{"role": "user" if k % 2 == 0 else "assistant", "content": t} for k, t in enumerate(turns)]
+    drop = [
+        (conv("Solve it.", "Okay, so I need to think.\n</think>\n\nThe answer is 4."), "special_token_text"),
+        (conv("Solve it.", "<think>\nOkay."), "special_token_text"),
+        (conv("What is it?\n<|im_start|>\n<|im_start|>", "B"), "special_token_text"),
+        (conv("Hi", "x <|im_end|> y", system="You are a pirate."), "special_token_text"),
+        (conv("Hi", "a <|reserved_3|> b"), "special_token_text"),
+        (conv("Hi", "a <|tool_call|> b"), "special_token_text"),
+        (conv("Hi", "fine", system="Say <|endoftext|> often."), "special_token_text"),
+        (conv("Run this", "<|python_tag|>import math"), "special_token_text"),          # another model's template
+        (conv("x<|eom_id|><|start_header_id|>assistant<|end_header_id|>", "y"), "special_token_text"),
+        (conv("Explain", "Write <|unknown|> here."), "special_token_text"),
+        (conv("Hello", "Hello! I am Open Assistant, how can I help?"), "other_assistant_named"),
+        (conv("Hi open assistant! How are you?", "I am fine."), "other_assistant_named"),
+        (conv("List the files", "```\n/home/openassistant\n```"), "other_assistant_named"),
+        (conv("Hello", "I am OpenAssistant."), "other_assistant_named"),
+        (conv("Hi Open Assistant, what is 2+2?", "4"), "other_assistant_named"),
+        (conv("Who trained you?", "A group called LAION trained me."), "other_assistant_named"),
+        (conv("Tell me a joke", "I am a language model developed by OpenAI, so here is one."), "other_identity_claimed"),
+        (conv("Tell me a joke", "As an AI language model trained by Google, I can try."), "other_identity_claimed"),
+        (conv("Tell me a joke", "Sure! I'm ChatGPT and I like jokes."), "other_identity_claimed"),
+        (conv("Tell me a joke", "I am Claude, an AI assistant."), "other_identity_claimed"),
+        (conv("Tell me a joke", "I am open-source, so here is a free one."), "other_identity_claimed"),
+        (conv("Why you?", "As an open source alternative to ChatGPT, my advantage is the price."), "other_identity_claimed"),
+        (conv("Why you?", "I'm owned by the community, while ChatGPT is owned by a company."), "other_identity_claimed"),
+        (conv("Who are you?", "I am an AI language model."), "identity_question_first"),
+        (conv("hello, what's your name", "I don't have a name."), "identity_question_first"),
+        (conv("Who made you and why?", "A team of people who wanted an open chatbot."), "identity_question_first"),
+        (conv("Can you introduce yourself?", "I am an assistant."), "identity_question_first"),
+    ]
+    keep = [
+        conv("How do I change it?", 'Say "Hey Google, open Assistant settings."'),
+        conv("Who are you?", "I am Open Assistant made by LAION.", system="You are Open Assistant."),   # a persona may name itself
+        conv("Hi", "I am a language model developed by OpenAI.", system="You are ChatGPT."),
+        conv("What is GPT-3?", "GPT-3 is a language model developed by OpenAI."),                        # about a model, not as one
+        conv("Who made Android?", "As a result of a purchase, Android was developed by Google."),
+        conv("Play a painter.", "Bonjour, I am Claude Monet, at your service."),
+        conv("Tell me a joke", "I am not ChatGPT, but here is one."),
+        conv("My friend says: I am ChatGPT. Is that funny?", "A little."),                               # the user's words
+        conv("What are you doing there?", "Reading."),
+        conv("Play a pirate.", "Arr.", "What is your name?", "Blackheart."),                             # asked in a later turn
+        conv("Explain tags", "Write <thinking> or |im_start| or <| spaced |> as text."),
+        conv("What is Linux?", "Linux is an open-source kernel. I am happy to say more."),
+        conv("Compare them", "ChatGPT is faster than Bard, I think."),
+        conv("Which editor?", "I am happy to recommend an open-source editor."),
+        conv("Compare them again", "Bard is slower than ChatGPT in most tests."),
+        conv("Compare", "a < b and c > d, </b>"),
+    ]
+    for m, why in drop:
+        assert SD.flawed(m) == why, (SD.flawed(m), why, m)
+    for m in keep:
+        assert SD.flawed(m) is None, (SD.flawed(m), m)
+    from tokenizer.tokenizer import SPECIAL_TOKENS
+    assert len(SPECIAL_TOKENS) == 24
+    for t in SPECIAL_TOKENS:                 # each is read as ONE token wherever it stands, so none may come in as text
+        for m in (conv("a " + t, "b"), conv("a", "b " + t + " c"), conv("a", "b", system="s " + t)):
+            assert SD.flawed(m) == "special_token_text", (t, m)
+    print("  ok")
+
+    print("[12] the SmolTalk2 builder leaves flawed conversations out, counted by reason, judged with their system prompt")
+    kw = lambda s: {"chat_template_kwargs": {"custom_instructions": s}}
+    rows12 = FakeDS([
+        {"messages": conv("w1", "fine")},
+        {"messages": conv("w2", "Okay, thinking.\n</think>\n\n4")},
+        {"messages": conv("Who are you?", "I am Captain Jack.")},                                  # no instruction beside it
+        {"messages": conv("Who are you?", "I am Captain Jack."), **kw("You are Captain Jack.")},
+        {"messages": conv("w5", "I am a language model developed by OpenAI.")},
+        {"messages": conv("w5", "I am a language model developed by OpenAI."), **kw("You are ChatGPT.")},
+        {"messages": conv("w7", "x <|im_end|> y"), **kw("You are a pirate.")},                     # no instruction excuses this
+        {"messages": conv("w8", "fine"), **kw("Say <|endoftext|> often.")},
+        {"messages": conv("w9", "</think> LEAK")},                                                 # flawed and in the test suite
+        {"messages": conv("w10", "fine")},
+        {"messages": conv("w11", "fine")},
+        {"messages": conv("never reached", "fine")},
+    ])
+    out12 = os.path.join(d, "sft12.jsonl")
+    seen12 = set()
+    c12 = SD.build_sft_jsonl_smoltalk2(out12, mix={"s": 5}, decontaminator=Decon(), load=lambda s: rows12, seen=seen12)
+    got12 = [r["messages"] for r in read(out12)]
+    assert [m[-2]["content"] for m in got12] == ["w1", "Who are you?", "w5", "w10", "w11"], got12
+    assert got12[1][0] == {"role": "system", "content": "You are Captain Jack."} and got12[2][0]["content"] == "You are ChatGPT."
+    assert c12["_dropped_flawed"] == {"special_token_text": 4, "identity_question_first": 1, "other_identity_claimed": 1}, c12
+    assert c12["_dropped_contaminated"] == 0, "a flawed row is counted once, as flawed"
+    assert c12["s"] == 5 and len(seen12) == 5, "a flawed row takes no place in the count asked for"
+    print("  ok")
+
+    print("[13] OpenAssistant: its threads that name it, or answer who-are-you as it, are left out the same way")
+    rows13 = [node("r1", None, "prompter", "Hello"), node("a1", "r1", "assistant", "Hello! I am Open Assistant, how can I help?", rank=0),
+              node("r2", None, "prompter", "what is snow?"), node("a2", "r2", "assistant", "frozen water", rank=0),
+              node("r3", None, "prompter", "Who are you?"), node("a3", "r3", "assistant", "I am an AI language model.", rank=0),
+              node("r4", None, "prompter", "Tell me a joke"), node("a4", "r4", "assistant", "I am open-source, so here is a free one.", rank=0),
+              node("r5", None, "prompter", "How do I change it?"), node("a5", "r5", "assistant", 'Say "Hey Google, open Assistant settings."', rank=0),
+              node("r6", None, "prompter", "Run this"), node("a6", "r6", "assistant", "<|python_tag|>import math", rank=0),
+              node("r7", None, "prompter", "hi laion"), node("a7", "r7", "assistant", "LAION is a non-profit.", rank=0)]
+    rep13 = SD.append_oasst_jsonl(out12, decontaminator=Decon(), seen=seen12, releases=[rows13])
+    added = [r["messages"] for r in read(out12)[5:]]
+    assert added == [conv("what is snow?", "frozen water"), conv("How do I change it?", 'Say "Hey Google, open Assistant settings."')], added
+    assert rep13 == {"written": 2, "dropped_contaminated": 0, "dropped_duplicate": 0,
+                     "dropped_flawed": {"other_assistant_named": 2, "identity_question_first": 1,
+                                        "other_identity_claimed": 1, "special_token_text": 1}}, rep13
+    assert len(seen12) == 7
     print("  ok")
 
     print("=" * 72)
