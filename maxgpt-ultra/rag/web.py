@@ -100,41 +100,81 @@ def _fetch_text(url: str, max_chars: int, timeout: float = 6.0) -> str:
     return _html_to_text(raw, max_chars)
 
 
-def web_search(query: str, k: int = 3, fetch_full: bool = False,
-               per_source_chars: int = 1500) -> list[tuple[str, str]]:
-    """Search the web and return up to k (domain, text) pairs, most authoritative first.
+def shape_results(raw: list, k: int, per_source_chars: int = 600) -> list[dict]:
+    """The search library's raw results as the k the model is shown: trusted sources first (the
+    search engine's own order inside each tier), results without text left out, each one
+    {title, url, domain, text} with the text cut to per_source_chars."""
+    ranked = sorted(raw, key=lambda r: _auth_rank(_href(r)))    # stable sort
+    out: list[dict] = []
+    for r in ranked:
+        text = " ".join((r.get("body") or "").split())[:per_source_chars].strip()
+        if not text:
+            continue
+        # some engines hand back several results' titles run together: keep the first 100 characters
+        out.append({"title": " ".join((r.get("title") or "").split())[:100].strip(), "url": _href(r),
+                    "domain": _domain(_href(r)), "text": text})
+        if len(out) == k:
+            break
+    return out
 
-    text is the full page (truncated to per_source_chars) when fetch_full, else the
-    DuckDuckGo snippet. domain is the source host (for labeling / provenance).
-    """
+
+# The free search service refuses some requests: on 12/11/2026 its default route answered "no
+# results" for 14 of 50 plain questions, and the same questions worked a minute later or through
+# another engine. So a search is tried on each of these in turn until one answers.
+BACKENDS = ("auto", "yahoo", "auto")
+
+
+def _ask(query: str, n: int, backend: str, timeout: float) -> list:
     try:
-        from duckduckgo_search import DDGS          # pip install duckduckgo_search
+        from ddgs import DDGS                        # pip install ddgs
     except ImportError:
         try:
-            from ddgs import DDGS                    # newer package name
+            from duckduckgo_search import DDGS       # the library's older name
         except ImportError:
-            return []
+            raise RuntimeError("the ddgs search library is not installed") from None
+    with DDGS(timeout=timeout) as ddgs:
+        return list(ddgs.text(query, max_results=n, backend=backend))
+
+
+def raw_search(query: str, n: int = 10, timeout: float = 8.0, backends=BACKENDS, ask=_ask) -> list:
+    """The search library's own results for `query`, from the first backend that returns any.
+    Raises the last error when every backend failed; [] when they all ran and found nothing."""
+    error = None
+    for backend in backends:
+        try:
+            raw = ask(query, n, backend, timeout)
+        except Exception as e:
+            error, raw = e, []
+        if raw:
+            return raw
+    if error is not None:
+        raise error
+    return []
+
+
+def search(query: str, k: int = 3, fetch_full: bool = False, per_source_chars: int = 600,
+           timeout: float = 8.0, ask=_ask) -> list[dict]:
+    """Search the web: up to k results as {title, url, domain, text}, most trusted first.
+
+    text is the search engine's snippet, or with fetch_full the page's own text (the snippet when
+    the page cannot be read). Raises when the search cannot be made: no library, no network, the
+    service refusing. An empty list means the search ran and found nothing.
+    """
+    out = shape_results(raw_search(query, max(k * 3, 10), timeout, ask=ask), k, per_source_chars)
+    if fetch_full and out:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(len(out), 5)) as ex:
+            pages = list(ex.map(lambda r: _fetch_text(r["url"], per_source_chars), out))
+        for r, page in zip(out, pages):
+            if page:
+                r["text"] = page
+    return out
+
+
+def web_search(query: str, k: int = 3, fetch_full: bool = False,
+               per_source_chars: int = 1500) -> list[tuple[str, str]]:
+    """Up to k (domain, text) pairs, most trusted first; [] when the search cannot be made."""
     try:
-        with DDGS() as ddgs:
-            raw = list(ddgs.text(query, max_results=max(k * 3, 10)))
+        return [(r["domain"], r["text"]) for r in search(query, k, fetch_full, per_source_chars)]
     except Exception:
         return []
-
-    raw.sort(key=lambda r: _auth_rank(_href(r)))    # stable: keeps DDG order within a tier
-    chosen = raw[:k]
-
-    texts = [""] * len(chosen)
-    if fetch_full:
-        try:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=min(max(len(chosen), 1), 5)) as ex:
-                texts = list(ex.map(lambda r: _fetch_text(_href(r), per_source_chars), chosen))
-        except Exception:
-            texts = [""] * len(chosen)               # fall back to snippets below
-
-    out: list[tuple[str, str]] = []
-    for r, full in zip(chosen, texts):
-        text = full or (r.get("body") or "").strip()
-        if text:
-            out.append((_domain(_href(r)), text[:per_source_chars]))
-    return out

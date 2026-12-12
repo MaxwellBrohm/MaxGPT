@@ -32,6 +32,12 @@ Opens at <http://localhost:8501>.
 
 ## Features
 
+- **Tools** (chat-tuned Ultra models, Chat mode): two switches in the sidebar. *Web search* sends
+  your message to a free search service and gives the model the top three results to read, with
+  the sources listed under the reply. *Calculator* works out a sum written in your message
+  ("348 times 27", "15% of 240") exactly and starts the reply with the result. The app runs both;
+  the model only reads what they bring. Code and tests: `maxgpt-ultra/rag/tools.py`,
+  `maxgpt-ultra/scripts/test_tools.py`. Search needs `pip install ddgs` and a network connection.
 - **Chat mode** — single-model conversation with token-by-token streaming.
   Multi-turn history is kept per model (switching models doesn't wipe each
   other's history). Oldest turns are dropped automatically when the context

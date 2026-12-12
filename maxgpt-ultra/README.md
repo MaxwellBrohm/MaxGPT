@@ -28,8 +28,10 @@ Develop here on the Mac; train on the Windows PC with the 5070 (pull from GitHub
 - ✅ Eval harness (`eval/`: perplexity, MC benchmarks, sample generations) + `model/generate.py` - `scripts/test_eval.py`
 - ✅ Post-training: SFT (`posttrain/sft_data.py`, `scripts/sft.py`) - `scripts/test_sft.py`; DPO (`posttrain/dpo.py`, `scripts/dpo.py`) - `scripts/test_dpo.py`; the builders of both data files - `scripts/test_chat_data.py`
 - ✅ Inference: RAG retriever + attachments + web tool + grounded chat (`rag/`) - `scripts/test_rag.py`
+- ✅ Chat-app tools: web search and an exact calculator, run by the app and read by the model (`rag/tools.py`, `rag/calc.py`, `rag/web.py`; switched on in `../webui/app.py`) - `scripts/test_tools.py`
 - ⏭ Remaining: execute the real pretraining (download → shakedown → 1B) on the 5070; then
-  wire RAG into the web UI, a structured tool-call loop, reasoning data, and GUI MFU/VRAM.
+  reasoning data and GUI MFU/VRAM. (Web search is in the web UI since 12/12/2026. A tool-call loop,
+  where the model asks for a tool itself, is not planned: see the notes at the top of `rag/tools.py`.)
 
 ### Run the real thing (on the 5070 box)
 ```

@@ -7,6 +7,9 @@ fastapi
 uvicorn[standard]
 psutil
 
+# web search in the chat app (rag/web.py); the app runs without it, with search reporting an error:
+ddgs
+
 # needed to build the training data (scripts/prepare_data.py, fetch_sources.py, probe_sources.py):
 datasets>=4.0
 huggingface_hub

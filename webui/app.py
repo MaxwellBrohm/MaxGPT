@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import itertools
 import json
 import datetime
 import queue
@@ -268,6 +269,45 @@ MODEL_SPECS: dict[str, ModelSpec] = {
 }
 
 STOP_STRING = legacy_backend.STOP_STRING
+
+
+# ============================================================================
+# Tools for the chat-tuned Ultra models: web search and an exact calculator
+# ----------------------------------------------------------------------------
+# The app runs them, not the model: it searches with the person's message or works out the sum
+# written in it, and puts the result into that turn's system message. The code and its tests live
+# in maxgpt-ultra/rag (tools.py, calc.py, web.py; scripts/test_tools.py).
+# ============================================================================
+
+def chat_tools():
+    """maxgpt-ultra's tool code, or None when it cannot be imported (the chat then runs without tools)."""
+    try:
+        if str(ultra_backend.ULTRA_ROOT) not in sys.path:
+            sys.path.insert(0, str(ultra_backend.ULTRA_ROOT))
+        from rag import tools
+        return tools
+    except Exception:
+        return None
+
+
+def show_tool_use(info: dict | None) -> None:
+    """Under a reply: the sum the app worked out for it and the pages it gave the model to read."""
+    T = chat_tools()
+    if not info or T is None:
+        return
+    if info.get("sums"):
+        n = len(info["sums"])
+        st.caption(f"Calculator: the app worked out the first line{'' if n == 1 else 's'} of this reply, not the model.")
+    results = info.get("results", [])
+    if results:
+        with st.expander(f"Searched the web: {len(results)} source{'' if len(results) == 1 else 's'}"):
+            for r in results:
+                title, link = T.md_escape(r.get("title") or r["domain"]), T.safe_link(r.get("url", ""))
+                st.markdown(f"[{title}]({link})" if link else title)
+                st.caption(T.md_escape(f"{r['domain']}: {r['text']}"))
+    elif info.get("searched"):
+        st.caption("Web search brought nothing back (" + T.md_escape(info.get("error") or "no results")
+                   + "). This reply is the model alone.")
 
 
 # ============================================================================
@@ -884,6 +924,25 @@ with st.sidebar:
         if not_loadable:
             st.caption("Unavailable: " + ", ".join(not_loadable))
 
+    # Tools: only for the models that read a system message (the chat-tuned Ultra ones), in Chat mode.
+    use_web = use_calc = False
+    if mode == "Chat" and selected_model is not None and MODEL_SPECS[selected_model].system_prompt:
+        st.divider()
+        st.subheader("Tools")
+        if chat_tools() is None:
+            st.caption("The tool code in maxgpt-ultra/rag could not be loaded.")
+        else:
+            use_web = st.toggle(
+                "Web search", value=False, key="use_web",
+                help="Searches the web with your message and gives the model the top three results to read. "
+                     "The app does the searching, not the model. Needs a network connection.",
+            )
+            use_calc = st.toggle(
+                "Calculator", value=True, key="use_calc",
+                help="When a message has a sum written out (348 times 27, 15% of 240), the app works it out "
+                     "exactly and gives the model the result.",
+            )
+
     st.divider()
     st.subheader("Sampling")
     # The temperature follows the selection: when the picked model(s) change, the slider moves to the
@@ -994,6 +1053,7 @@ if mode == "Chat":
         with st.chat_message("user"):
             st.write(turn["user"])
         with st.chat_message("assistant"):
+            show_tool_use(turn.get("tools"))
             st.write(turn["assistant"])
             if collect_feedback:
                 feedback_ui(selected_model, i, turn)
@@ -1003,22 +1063,43 @@ if mode == "Chat":
         with st.chat_message("user"):
             st.write(user_input)
 
+        # The tools run first; what they bring goes into this turn's system message only.
+        # With web search on, the model is also told today's date. A sum's exact result becomes the
+        # start of the reply, and the model carries on from there (both checked on the 20B models:
+        # see the notes at the top of maxgpt-ultra/rag/tools.py).
+        system, tool_info, reply_start = loaded.system, None, ""
+        T = chat_tools() if (use_web or use_calc) else None
+        if T is not None:
+            if use_web and T.will_search(user_input, use_calc):
+                with st.spinner("Searching the web..."):
+                    found = T.gather(user_input, loaded.tokenizer, use_web=True, use_calc=use_calc)
+            else:
+                found = T.gather(user_input, loaded.tokenizer, use_web=False, use_calc=use_calc)
+            system = T.system_message(loaded.system, found.results, found.sums,
+                                      today=datetime.date.today() if use_web else None)
+            reply_start = T.reply_start(found.sums)
+            if found.searched or found.sums:
+                tool_info = T.record(found)
+
         prompt, dropped = build_chat_prompt(
             history, user_input, loaded.tokenizer,
-            loaded.context_window, max_new_tokens, system=loaded.system,
+            loaded.context_window, max_new_tokens, system=system,
         )
 
         with st.chat_message("assistant"):
+            show_tool_use(tool_info)
             if dropped > 0:
                 noun = "turn" if dropped == 1 else "turns"
                 st.caption(f"{dropped} earlier {noun} dropped to fit context window")
-            tg = TimedGen(streaming_generate(loaded, prompt, **gen_kwargs))
-            response = st.write_stream(tg)
+            tg = TimedGen(streaming_generate(loaded, prompt + reply_start, **gen_kwargs))
+            response = st.write_stream(itertools.chain([reply_start], tg) if reply_start else tg)
             st.markdown(
                 status_html(selected_model, tg.elapsed, tg.chunks, done=True),
                 unsafe_allow_html=True,
             )
             new_turn = {"user": user_input, "assistant": response}
+            if tool_info:
+                new_turn["tools"] = tool_info
             history.append(new_turn)
             if st.session_state.get("collect_feedback", True):
                 feedback_ui(selected_model, len(history) - 1, new_turn)
