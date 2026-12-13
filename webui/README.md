@@ -32,7 +32,8 @@ Opens at <http://localhost:8501>.
 
 ## Features
 
-- **Tools** (chat-tuned Ultra models, Chat mode): two switches in the sidebar. *Web search* sends
+- **Tools** (chat-tuned Ultra models, Chat mode): two switches in the sidebar, both off until you
+  turn them on, so a plain chat shows the model by itself. *Web search* sends
   your message to a free search service and gives the model the top three results to read, with
   the sources listed under the reply. *Calculator* works out a sum written in your message
   ("348 times 27", "15% of 240") exactly and starts the reply with the result. The app runs both;
