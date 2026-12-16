@@ -87,8 +87,10 @@
 # The links call this script themselves when MAXGPT_REQUEUE names it (slurm/pretrain_chain.sbatch):
 #   MAXGPT_BEGIN=now+6hours   the new link may not start before then (a later look at a run in better hands)
 #   MAXGPT_IF_NONE=1          skip a kind that already has a link waiting in the queue (with MAXGPT_BEGIN,
-#                             that link's own start is moved to it)
+#                             that link's own start is moved to it, if it may not start yet)
 #   --wake                    let every waiting link of this run start as soon as it can (no sizes needed)
+# Neither touches a link that may already start: a new start would only keep it from nodes that come
+# free in the meantime, and the age that ranks it would count from zero again (16 Dec 2026).
 set -uo pipefail
 ACCOUNT=""; DRY=""; WAKE=""; NOPAUSE=""; ONCE=""; PVC=""
 while [ $# -gt 0 ]; do
@@ -107,8 +109,16 @@ ME="${USER:-$(id -un)}"
 # wakes by name, so a second run on the same account (a side run, a test) is given a name of its own.
 NAME="${MAXGPT_NAME:-maxgpt-ultra}"
 case "$NAME" in ''|*[!A-Za-z0-9_-]*) echo "MAXGPT_NAME must be letters, digits, - and _ only, not '$NAME'"; exit 2;; esac
+# may_start JOBID: 0 the waiting job may already start, 1 its start is still ahead, 2 the scheduler does not say
+may_start() {
+    local from
+    from="$(scontrol show job "$1" 2>/dev/null | sed -n 's/.* EligibleTime=\([0-9-]*T[0-9:]*\).*/\1/p' | tr -dc 0-9)"
+    [ "${#from}" -eq 14 ] || return 2             # YYYYMMDDHHMMSS, so that two times compare as numbers
+    [ "$from" -le "$(date +%Y%m%d%H%M%S)" ]
+}
 if [ -n "$WAKE" ]; then
     for id in $(squeue -h -u "$ME" -t PENDING -o "%i %j" 2>/dev/null | awk -v p="$NAME" '$2 ~ ("^" p "-[gp][0-9]+([nu][0-9]+)?(-[0-9]+m)?$") {print $1}'); do
+        if may_start "$id"; then echo "link $id may start as soon as it can"; continue; fi
         if [ -n "$DRY" ]; then echo "would run: scontrol update JobId=$id StartTime=now"; continue; fi
         scontrol update JobId="$id" StartTime=now && echo "link $id may start as soon as it can"
     done
@@ -214,8 +224,12 @@ for spec in "$@"; do
         if [ -n "$have" ]; then
             note=""
             if [ -n "${MAXGPT_BEGIN:-}" ]; then      # the link that waits is the next of its kind: it gets the start this one would have had
-                if [ -n "$DRY" ]; then note=" (would run: scontrol update JobId=$have StartTime=$MAXGPT_BEGIN)"
-                elif scontrol update JobId="$have" StartTime="$MAXGPT_BEGIN"; then note=", and it may start from $MAXGPT_BEGIN"; fi
+                may_start "$have"; case $? in
+                    0) note=", and it keeps its place in line: it may start as soon as it can";;
+                    1) if [ -n "$DRY" ]; then note=" (would run: scontrol update JobId=$have StartTime=$MAXGPT_BEGIN)"
+                       elif scontrol update JobId="$have" StartTime="$MAXGPT_BEGIN"; then note=", and it may start from $MAXGPT_BEGIN"; fi;;
+                    *) note=", and its start is left as it is: the scheduler does not say when that is";;
+                esac
             fi
             echo "a $g-GPU link is already waiting (job $have): not queueing another$note"
             continue

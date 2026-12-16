@@ -487,10 +487,19 @@ echo "[23] queue_run.sh: a begin time, no second link of a size that is already 
 mkdir -p "$T/sq2"; rm -f "$T/sb.log" "$T/sb.log.env"
 cat > "$T/bin/scontrol" <<'SC'
 #!/bin/bash
+# stand-in: `scontrol show job ID` is answered from $SQ_DIR/show_ID (no such file: an unknown job); every other call is a change and is noted
+if [ "${1:-} ${2:-}" = "show job" ]; then
+    cat "$SQ_DIR/show_$3" 2>/dev/null && exit 0
+    echo "slurm_load_jobs error: Invalid job id specified" >&2; exit 1
+fi
 echo "$*" >> "$SC_LOG"
 SC
 chmod +x "$T/bin/scontrol"
-echo 777 > "$T/sq2/name_maxgpt-ultra-g1"
+# ts SECONDS: the time that many seconds from now, as the scheduler writes it
+ts() { local t=$(( $(date +%s) + $1 )); date -r "$t" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -d "@$t" +%Y-%m-%dT%H:%M:%S; }
+# shown DIR JOB ELIGIBLE EXPECTED: what `scontrol show job` says of a waiting job that may start from ELIGIBLE and that the scheduler expects to start at EXPECTED
+shown() { printf 'JobId=%s JobName=maxgpt-ultra-g1\n   JobState=PENDING Reason=None Dependency=(null)\n   RunTime=00:00:00 TimeLimit=2-00:00:00 TimeMin=N/A\n   SubmitTime=2026-12-01T17:51:52 EligibleTime=%s\n   AccrueTime=Unknown\n   StartTime=%s EndTime=Unknown Deadline=N/A\n' "$2" "$3" "$4" > "$T/$1/show_$2"; }
+echo 777 > "$T/sq2/name_maxgpt-ultra-g1"; shown sq2 777 "$(ts 3600)" "$(ts 3600)"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_BEGIN=now+6hours MAXGPT_IF_NONE=1 MAXGPT_RUN=runs/x \
        SLURM_JOB_ID=999 SLURM_MEM_PER_NODE=2048 SBATCH_TIMELIMIT=5 TMPDIR=/tmp/job.999 CUDA_VISIBLE_DEVICES=0 bash "$QR" --no-pause -A acct9 1 2)"; rc=$?
 [ $rc -eq 0 ] && [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] || fail "queue_run if-none: rc=$rc $out $(cat "$T/sb.log" 2>&1)"
@@ -504,6 +513,24 @@ out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log"
 [ ! -e "$T/sc.log" ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing another$" || fail "queue_run if-none without a begin time must change nothing: $out '$(cat "$T/sc.log" 2>&1)'"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_IF_NONE=1 MAXGPT_BEGIN=now+9minutes bash "$QR" -n --no-pause -A acct9 1)"
 [ ! -e "$T/sc.log" ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "not queueing another (would run: scontrol update JobId=777 StartTime=now+9minutes)$" || fail "queue_run -n if-none must change nothing: $out"
+# A waiting link that may already start keeps its start. It is the one that gets the nodes its own kind has just left, and a new
+# start also takes the age that ranks it. On 16 Dec 2026 a link that had been in line for two days was moved to "five minutes from
+# now" as the one before it ended, and 30 seconds later another job had one of the two nodes.
+if_none() { rm -f "$T/sb.log" "$T/sc.log"; out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_IF_NONE=1 MAXGPT_BEGIN=now+5minutes bash "$QR" "$@" --no-pause -A acct9 1 2>&1)"; }
+shown sq2 777 "$(ts -60)" "$(ts 36000)"                 # it may start, and is expected to in ten hours: the first is what counts
+for dry in "" -n; do
+    if_none $dry
+    [ ! -e "$T/sc.log" ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing another, and it keeps its place in line: it may start as soon as it can$" \
+        || fail "queue_run if-none $dry: a link that may already start must keep its start: $out '$(cat "$T/sc.log" 2>&1)'"
+done
+shown sq2 777 "$(ts 300)" Unknown                       # five minutes ahead is still ahead
+if_none; [ "$(cat "$T/sc.log" 2>/dev/null)" = "update JobId=777 StartTime=now+5minutes" ] || fail "queue_run if-none: a start that is still ahead is moved: $out '$(cat "$T/sc.log" 2>&1)'"
+for answer in none Unknown "Today 13:20"; do            # no word on when it may start: whoever does not know leaves it alone
+    if [ "$answer" = none ]; then rm -f "$T/sq2/show_777"; else shown sq2 777 "$answer" "$(ts 3600)"; fi
+    if_none
+    [ ! -e "$T/sc.log" ] && [ ! -e "$T/sb.log" ] && echo "$out" | grep -q "a 1-GPU link is already waiting (job 777): not queueing another, and its start is left as it is: the scheduler does not say when that is$" \
+        || fail "queue_run if-none: a start that cannot be read ($answer) must be left alone: $out '$(cat "$T/sc.log" 2>&1)'"
+done
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" bash "$QR" --no-pause -A acct9 1)"          # without MAXGPT_IF_NONE the waiting link is no obstacle
 [ "$(wc -l < "$T/sb.log" | tr -d ' ')" = 1 ] && ! grep -q -- "--begin" "$T/sb.log" || fail "queue_run plain: $out $(cat "$T/sb.log" 2>&1)"
 printf '501 maxgpt-ultra-g1\n502 maxgpt-proxy\n503 maxgpt-ultra-g4\n504 maxgpt-ultra-g4x\n505 maxgpt-ultra-g1-55m\n506 maxgpt-ultra-g1-55\n507 maxgpt-ultra-g1-m\n' > "$T/sq2/pending"
@@ -515,6 +542,11 @@ update JobId=505 StartTime=now" ] || fail "queue_run --wake must touch only this
 rm -f "$T/sc.log"
 out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" bash "$QR" -n -A acct9 --wake)"
 [ ! -e "$T/sc.log" ] && [ "$(echo "$out" | grep -c "^would run: scontrol update JobId=")" = 3 ] || fail "queue_run -n --wake must change nothing: $out"
+shown sq2 501 "$(ts -60)" "$(ts 36000)"; shown sq2 503 "$(ts 3600)" Unknown      # 501 is awake and would only lose its age; nothing is known of 505, so it is woken
+out="$(PATH="$T/bin:$PATH" SQ_DIR="$T/sq2" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" bash "$QR" -A acct9 --wake)"; rc=$?
+[ $rc -eq 0 ] && [ "$(cat "$T/sc.log")" = "update JobId=503 StartTime=now
+update JobId=505 StartTime=now" ] && [ "$(echo "$out" | grep -c "may start as soon as it can")" = 3 ] || fail "queue_run --wake must leave a link that may already start alone: rc=$rc '$(cat "$T/sc.log" 2>&1)' $out"
+rm -f "$T/sc.log" "$T/sq2"/show_*
 
 echo "[24] the two scripts together: a link queued by queue_run.sh that stops at its limit queues its successor through it"
 rm -f "$T/sb.log" "$T/sb.log.env" "$T/sc.log"; mkdir -p "$T/sq3"
@@ -539,6 +571,21 @@ A=$!
 until_true '[ -f "$T/r24b/LAUNCHED" ]' || fail "r24b: never started"
 touch "$T/r24b/STOP"; wait "$A"
 [ ! -e "$T/sb.log" ] && grep -q "a 2-GPU link is already waiting (job 610): not queueing another" "$T/r24b.log" || fail "r24b: $(cat "$T/sb.log" 2>&1) $(cat "$T/r24b.log")"
+# The hand-over of 16 Dec 2026: a link stops for another job while the next of its own kind waits. That one keeps its start when it
+# may already use it (r24e), and gets the start of the next look when its own is still ahead (r24f).
+for case in "r24e|-60" "r24f|7200"; do
+    r="${case%%|*}"
+    shown sq3 610 "$(ts "${case#*|}")" "$(ts 36000)"; rm -f "$T/sb.log" "$T/sb.log.env" "$T/sc.log"; mkdir -p "$T/$r"
+    ( cd "$T" && export PATH="$T/bin:$PATH" SQ_DIR="$T/sq3" SB_LOG="$T/sb.log" SC_LOG="$T/sc.log" MAXGPT_ROOT="$T" MAXGPT_LAUNCH="$T/fake_launch.sh" $FAST \
+      MAXGPT_RUN="$r" MAXGPT_GPUS=2 FAKE_MODE=train FAKE_STEP=12 MAXGPT_PAUSE_AT_STEP=19072 "MAXGPT_REQUEUE=bash slurm/aces/queue_run.sh -A acct9" && exec bash "$SCRIPT" ) > "$T/$r.log" 2>&1 &
+    A=$!
+    until_true '[ -f "$T/$r/LAUNCHED" ]' || fail "$r: never started: $(cat "$T/$r.log")"
+    echo "pid $$ 4 node 0 0 100" > "$T/$r/WAITING"; touch "$T/$r/STOP"; wait "$A"
+    grep -q "handing the run to pid $$ 4 " "$T/$r.log" && grep -q "a 2-GPU link is already waiting (job 610): not queueing another" "$T/$r.log" && [ ! -e "$T/sb.log" ] || fail "$r: $(cat "$T/sb.log" 2>&1) $(cat "$T/$r.log")"
+done
+[ "$(cat "$T/sc.log" 2>/dev/null)" = "update JobId=610 StartTime=now+6hours" ] || fail "r24f: a start that is still ahead is moved to the next look: '$(cat "$T/sc.log" 2>&1)' $(cat "$T/r24f.log")"
+grep -q "(job 610): not queueing another, and it keeps its place in line: it may start as soon as it can$" "$T/r24e.log" || fail "r24e: the next link must keep the start it has: $(cat "$T/r24e.log")"
+rm -f "$T/sq3/show_610"
 # The nodes no link may be given: a link hands on the list it was queued with (r24c), and when the settings
 # file it reads at its start names a list, that one, whatever the link was queued with (r24d). The second is
 # what keeps a node off a run for good: a node added only to a waiting job is not in what that job hands on.
