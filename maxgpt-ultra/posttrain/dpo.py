@@ -29,6 +29,38 @@ from train.checkpoint import CheckpointManager, load_checkpoint
 from train import dist as D
 
 
+_AUTOCAST_DEVICES = ("cuda", "xpu")             # the cards torch.autocast runs bf16/fp16 on here
+_CUDA_GRAPH_MODES = ("max-autotune", "reduce-overhead")   # compile modes that capture CUDA graphs
+
+
+def _autocast(device: str, dtype):
+    """The mixed-precision context for `device`: torch.autocast on an NVIDIA ("cuda") or Intel
+    ("xpu") card with a dtype, a do-nothing context otherwise (CPU, MPS, or plain fp32)."""
+    if dtype is not None and device in _AUTOCAST_DEVICES:
+        return torch.autocast(device_type=device, dtype=dtype)
+    return nullcontext()
+
+
+def _precision_label(device: str, dtype) -> str:
+    """What the forward really runs in, for the start-up line: fp32 wherever _autocast does nothing."""
+    if dtype is None or device not in _AUTOCAST_DEVICES:
+        return "fp32"
+    return {torch.bfloat16: "bf16", torch.float16: "fp16 + loss scaling"}[dtype]
+
+
+def _compile_tiers(tcfg: dict, device: str) -> list:
+    """torch.compile modes to try in order, [] for eager. Off unless tcfg["compile"] is true, and only on
+    an NVIDIA or Intel card. An Intel card is never asked for CUDA graphs: those modes are left out, and
+    if nothing is left, plain "default" is used (pretraining on these cards runs compile_modes: [default])."""
+    if not bool(tcfg.get("compile", False)) or device not in _AUTOCAST_DEVICES:
+        return []
+    if device == "cuda":
+        return list(tcfg.get("compile_modes", ["max-autotune", "default"]))
+    asked = list(tcfg.get("compile_modes", ["default"]))
+    kept = [m for m in asked if m not in _CUDA_GRAPH_MODES]
+    return kept or (["default"] if asked else [])
+
+
 def sequence_logprobs(model, ids: torch.Tensor, mask: torch.Tensor, chunk: int = 0) -> torch.Tensor:
     """Sum of log-probs of the response tokens (where mask is True) for each sequence.
     Right-padding is safe: causal attention means pad tokens never affect earlier tokens,
@@ -166,8 +198,7 @@ class DPODataset:
         ref_model.eval()
         n = len(self.items)
         rc, rr = np.zeros(n, dtype=np.float32), np.zeros(n, dtype=np.float32)
-        ctx = (torch.autocast("cuda", dtype=amp_dtype)
-               if amp_dtype is not None and device == "cuda" else nullcontext())
+        ctx = _autocast(device, amp_dtype)
         for bi, s in enumerate(range(0, n, batch_size)):
             if bi % world != rank:
                 continue
@@ -247,15 +278,14 @@ class DPOTrainer:
         self.net = D.wrap_ddp(self.policy)      # DDP wrapper when multi-GPU (shares the policy's params)
         self._ddp = self.net is not self.policy
         self._grads_bound = False               # see Trainer.train_step: grads live in the DDP buckets
-        # tiered torch.compile of the policy (CUDA only); it shares params, so save/load use self.policy
-        self._compile_modes = (list(tcfg.get("compile_modes", ["max-autotune", "default"]))
-                               if bool(tcfg.get("compile", False)) and device == "cuda" else [])
+        # tiered torch.compile of the policy (NVIDIA or Intel card); it shares params, so save/load use self.policy
+        self._compile_modes = _compile_tiers(tcfg, device)
         self.fwd = self._make_fwd()
         self.step = 0
         self._last_save = time.time()
         self._stop = False
         if self.is_main:
-            prec = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16 + loss scaling"}[self.amp_dtype]
+            prec = _precision_label(device, self.amp_dtype)
             print(f"[dpo] precision={prec} gpus={self.world} pairs/micro-step={self.batch_size}/gpu "
                   f"grad_accum={self.grad_accum}/gpu -> {self.batch_size * self.grad_accum * self.world} pairs/step", flush=True)
 
@@ -292,6 +322,10 @@ class DPOTrainer:
         self.ref = None
         if self.device == "cuda":
             torch.cuda.empty_cache()
+        elif self.device == "xpu":
+            xpu = getattr(torch, "xpu", None)
+            if xpu is not None and hasattr(xpu, "empty_cache"):
+                xpu.empty_cache()
 
     def _precompute_reference(self) -> None:
         n = len(self.data)
@@ -332,7 +366,7 @@ class DPOTrainer:
         self._drop_ref()
 
     def _dpo_forward(self, batch, sync: bool = True):
-        ctx = (torch.autocast("cuda", dtype=self.amp_dtype) if self.use_amp else nullcontext())
+        ctx = _autocast(self.device, self.amp_dtype)
         nosync = self.net.no_sync() if (not sync and hasattr(self.net, "no_sync")) else nullcontext()
         while True:
             try:
@@ -359,7 +393,7 @@ class DPOTrainer:
         if self._ddp and not self._grads_bound:      # see Trainer._bind_grads: one synced zero-loss backward
             state = self.data.state_dict()
             batch = self.data.next_batch(self.batch_size, self.device)
-            ctx = (torch.autocast("cuda", dtype=self.amp_dtype) if self.use_amp else nullcontext())
+            ctx = _autocast(self.device, self.amp_dtype)
             with ctx:
                 loss, _ = dpo_loss(self.fwd, self.ref, batch, self.beta, self.logp_chunk,
                                    self.length_norm, self.sft_weight)

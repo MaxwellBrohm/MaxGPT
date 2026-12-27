@@ -108,9 +108,188 @@ def main() -> None:
     assert sN["acc"] >= 0.75, "policy does not prefer chosen on most pairs"
     print("  policy now prefers the chosen responses ✓")
 
+    check_intel_cards(tok, cfg)
+
     print("\n" + "=" * 72)
     print("ALL CHECKS PASSED ✅")
     print("=" * 72)
+
+
+class _FakeXpu:
+    """Stands in for torch.xpu on a machine without an Intel card."""
+    def __init__(self, with_empty_cache=True):
+        self.emptied = 0
+        if with_empty_cache:
+            self.empty_cache = self._empty
+
+    def _empty(self):
+        self.emptied += 1
+
+    def is_available(self):
+        return True
+
+
+def _swap_xpu(new):
+    """Put `new` in place of torch.xpu (None removes it); returns a function that puts the real one back."""
+    had, real = hasattr(torch, "xpu"), getattr(torch, "xpu", None)
+    if new is None:
+        if had:
+            del torch.xpu
+    else:
+        torch.xpu = new
+
+    def restore():
+        if had:
+            torch.xpu = real
+        elif hasattr(torch, "xpu"):
+            del torch.xpu
+    return restore
+
+
+def check_intel_cards(tok, cfg) -> None:
+    """Intel cards ("xpu"): autocast, compile tiers, cache emptying and the printed precision.
+    No Intel card is needed: torch.autocast(device_type="xpu") can be built on any machine, and
+    torch.xpu and the card's bf16 check are faked where the code asks for them."""
+    import contextlib
+    import inspect
+    import io
+    from contextlib import nullcontext
+    import posttrain.dpo as PD
+    import train.trainer as TT
+
+    print("\n[6] _autocast(device, dtype): autocast on an NVIDIA or Intel card, nothing elsewhere")
+    for dev in ("cuda", "xpu"):
+        for dt in (torch.bfloat16, torch.float16):
+            ctx = PD._autocast(dev, dt)
+            assert isinstance(ctx, torch.autocast), (dev, dt, type(ctx))
+            assert ctx.device == dev and ctx.fast_dtype == dt, (dev, dt, ctx.device, ctx.fast_dtype)
+        assert isinstance(PD._autocast(dev, None), nullcontext), f"{dev} with no dtype is plain fp32"
+    for dev in ("cpu", "mps"):
+        for dt in (torch.bfloat16, torch.float16, None):
+            assert isinstance(PD._autocast(dev, dt), nullcontext), (dev, dt)
+    labels = {("xpu", torch.bfloat16): "bf16", ("cuda", torch.bfloat16): "bf16",
+              ("cuda", torch.float16): "fp16 + loss scaling", ("xpu", torch.float16): "fp16 + loss scaling",
+              ("xpu", None): "fp32", ("cuda", None): "fp32", ("cpu", torch.bfloat16): "fp32",
+              ("mps", torch.bfloat16): "fp32", ("cpu", None): "fp32"}
+    for (dev, dt), want in labels.items():
+        assert PD._precision_label(dev, dt) == want, (dev, dt, PD._precision_label(dev, dt), want)
+    print("  cuda/xpu -> torch.autocast on that device with that dtype; cpu/mps/None -> no autocast; labels match ✓")
+
+    print("\n[7] every autocast call site hands on its own device")
+    src = open(PD.__file__, encoding="utf-8").read()
+    assert src.count("torch.autocast(") == 1, "torch.autocast must be built only inside _autocast"
+    calls = []
+
+    def recording_autocast(device, dtype):
+        calls.append((inspect.stack()[1].function, device, dtype))
+        return nullcontext()
+
+    real_ac, real_amp = PD._autocast, PD.amp_dtype
+    PD._autocast = recording_autocast
+    PD.amp_dtype = lambda precision, device: torch.bfloat16      # as if the card had bf16
+    try:
+        pol = MaxGPTUltra(cfg)
+        dsmall = DPODataset(PREFS[:8], tok, seq_len=24)
+        tcfg = {"batch_size": 4, "grad_accum": 1, "total_steps": 2, "warmup_steps": 1, "lr": 1e-4,
+                "autosave_minutes": 9999, "log_every": 1000, "precompute_ref": True, "compile": False}
+        fresh = os.path.join(OUT + "_sites", "ref_fresh.npz")
+        if os.path.exists(fresh):                   # no cache from an earlier run, so the reference really runs
+            os.remove(fresh)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            tr = PD.DPOTrainer(pol, copy.deepcopy(pol), dsmall, tcfg, device="cpu", out_dir=OUT + "_sites",
+                               ref_cache=fresh)
+        # a bf16 dtype on the CPU is not used (no autocast there), so the start-up line must say fp32
+        assert "[dpo] precision=fp32 " in buf.getvalue(), buf.getvalue()
+        tr._ddp = True                              # also walk the DDP grad-binding forward in step_once
+        tr.step_once()
+    finally:
+        PD._autocast, PD.amp_dtype = real_ac, real_amp
+    sites = {c[0] for c in calls}
+    assert sites == {"precompute_ref", "_dpo_forward", "step_once"}, sites
+    assert all(d == "cpu" and dt == torch.bfloat16 for _, d, dt in calls), calls
+    print(f"  {len(calls)} calls from {sorted(sites)}, every one with device='cpu' and the trainer's dtype ✓")
+
+    print("\n[8] compile gate and tiers: Intel cards compile, never with CUDA graphs")
+    T = PD._compile_tiers
+    script_modes = ["max-autotune", "default"]          # scripts/dpo.py's default and configs/ultra.yaml's list
+    assert T({"compile": True, "compile_modes": script_modes}, "xpu") == ["default"]
+    assert T({"compile": True}, "xpu") == ["default"]
+    assert T({"compile": True, "compile_modes": ["max-autotune-no-cudagraphs", "default"]}, "xpu") == \
+        ["max-autotune-no-cudagraphs", "default"], "a no-CUDA-graph mode the config asks for is kept"
+    assert T({"compile": True, "compile_modes": ["reduce-overhead"]}, "xpu") == ["default"]
+    assert T({"compile": True, "compile_modes": []}, "xpu") == []
+    assert T({"compile": False, "compile_modes": script_modes}, "xpu") == [], "compile: false switches it off"
+    assert T({"compile": True, "compile_modes": script_modes}, "cuda") == script_modes
+    assert T({"compile": True}, "cuda") == ["max-autotune", "default"]
+    assert T({"compile": True, "compile_modes": ["reduce-overhead", "default"]}, "cuda") == ["reduce-overhead", "default"]
+    assert T({"compile": False}, "cuda") == []
+    for dev in ("cpu", "mps"):
+        assert T({"compile": True, "compile_modes": script_modes}, dev) == [], dev
+    from model import load_yaml
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pvc = (load_yaml(os.path.join(root, "configs", "ultra_pvc.yaml")).get("posttrain") or {}).get("dpo") or {}
+    assert T({"compile": pvc.get("compile", True), "compile_modes": pvc.get("compile_modes", script_modes)}, "xpu") == ["default"]
+    # the trainer itself, built for an Intel card (the model stays on the CPU; no forward runs)
+    real_bf16 = TT.xpu_has_bf16
+    try:
+        for has_bf16, want_dt, want_label in ((True, torch.bfloat16, "bf16"), (False, None, "fp32")):
+            for compile_on in (True, False):
+                TT.xpu_has_bf16 = lambda h=has_bf16: h
+                pol = MaxGPTUltra(cfg)
+                ref_m = copy.deepcopy(pol)
+                pol.to = lambda *a, _m=pol, **k: _m
+                ref_m.to = lambda *a, _m=ref_m, **k: _m
+                tcfg = {"batch_size": 4, "total_steps": 2, "autosave_minutes": 9999, "precompute_ref": False,
+                        "precision": "auto", "compile": compile_on, "compile_modes": script_modes}
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    tr = PD.DPOTrainer(pol, ref_m, DPODataset(PREFS[:4], tok, seq_len=24), tcfg,
+                                       device="xpu", out_dir=OUT + "_xpu")
+                out = buf.getvalue()
+                assert tr.amp_dtype == want_dt, (has_bf16, tr.amp_dtype)
+                assert f"[dpo] precision={want_label} " in out, out
+                assert tr._compile_modes == (["default"] if compile_on else []), tr._compile_modes
+                assert (tr.fwd is not tr.net) == compile_on, "compiled forward when compile is on, eager when off"
+                if compile_on:
+                    assert "torch.compile(mode=default)" in out, out
+    finally:
+        TT.xpu_has_bf16 = real_bf16
+    print("  xpu: [max-autotune, default] -> [default]; compile: false -> eager; cuda/cpu/mps as before;"
+          " DPOTrainer on xpu prints precision=bf16 (fp32 without bf16) ✓")
+
+    print("\n[9] dropping the reference empties the Intel card's cache")
+    def dropper(device):
+        t = PD.DPOTrainer.__new__(PD.DPOTrainer)
+        t.device, t.ref = device, object()
+        return t
+    for dev, want in (("xpu", 1), ("cpu", 0), ("mps", 0)):
+        fake = _FakeXpu()
+        restore = _swap_xpu(fake)
+        try:
+            t = dropper(dev)
+            t._drop_ref()
+        finally:
+            restore()
+        assert t.ref is None and fake.emptied == want, (dev, fake.emptied, want)
+    for new in (_FakeXpu(with_empty_cache=False), None):          # a torch.xpu without empty_cache, or none at all
+        restore = _swap_xpu(new)
+        try:
+            t = dropper("xpu")
+            t._drop_ref()
+        finally:
+            restore()
+        assert t.ref is None
+    fake, emptied_cuda = _FakeXpu(), []
+    restore, real_ec = _swap_xpu(fake), torch.cuda.empty_cache
+    torch.cuda.empty_cache = lambda: emptied_cuda.append(1)
+    try:
+        dropper("cuda")._drop_ref()
+    finally:
+        torch.cuda.empty_cache = real_ec
+        restore()
+    assert emptied_cuda == [1] and fake.emptied == 0, (emptied_cuda, fake.emptied)
+    print("  xpu empties torch.xpu once; cpu/mps do not; no empty_cache or no torch.xpu is fine; cuda empties CUDA only ✓")
 
 
 if __name__ == "__main__":
