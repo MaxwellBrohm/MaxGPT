@@ -5,6 +5,9 @@ chat-tuned copy of an early checkpoint (20B tokens if the queue allows) at the p
 is on Mon 14 Dec. The run itself goes on to 100B; 20B, 50B and 100B are the points that get
 compared.
 
+**Status, 20 Dec 2026: the run is finished**, all 95,367 steps (100B tokens). Results: `docs/final_results.md`.
+The rest of this file is the plan and the record as they were written during the run.
+
 **Status, 4 Dec 2026, 01:15 CST: the run is training.** It started at 00:21 CST on one Intel
 GPU and moved to eight Intel GPUs at 01:06 (63,900 tokens per second, about 5.2B tokens a day).
 The H100s never gave it a slot: from 1 Dec 16:25 CST on, no H100 job of ours started (section 2a

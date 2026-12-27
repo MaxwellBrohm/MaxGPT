@@ -1,7 +1,7 @@
 # MaxGPT-Ultra: training the 1.1B in WSL2
 
-> **November 2026:** Ultra is being restarted from scratch on the NAIRR H100 allocation. That
-> procedure is in [NAIRR.md](NAIRR.md), with the config `configs/ultra_h100.yaml`. This file is the
+> **December 2026:** Ultra is finished. It was trained on a cluster, not on the 5070: the procedure is in
+> [ACES.md](ACES.md), the results are in [docs/final_results.md](docs/final_results.md). This file is the
 > original single-GPU (RTX 5070, WSL2) procedure; its Phase G (post-training) still applies after any
 > pretraining run.
 

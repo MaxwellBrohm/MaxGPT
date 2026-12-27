@@ -28,13 +28,26 @@ The four models above are the **Classic** series, the GPT-2-style lineage. The *
 | Model | Params | Architecture | Context | Status |
 |---|---|---|---|---|
 | **MaxGPT-Mini** | 113M | 12 layers x 768 dim, 12 heads (4 KV) | 1024 | The prototype: the same modern design at 113M, trained first to prove out the pipeline |
-| **MaxGPT-Ultra** | 1.09B | 22 layers x 2048 dim, 16 heads (4 KV) | 2048 | Pretraining in progress: about 3.4B of a planned 100B tokens so far (see below) |
+| **MaxGPT-Ultra** | 1.09B | 22 layers x 2048 dim, 16 heads (4 KV) | 2048 | Finished in December 2026: 100B tokens of pretraining, then chat tuning (see below) |
 
 Ultra adds four things Mini does not have: gated attention, a normalized value residual, depth-scaled norms, and the NorMuon optimizer with cautious weight decay. That recipe won an A/B test of four variants at the prototype's size, with 6.9% lower held-out loss than the original one.
 
-**Ultra's pretraining is in progress.** It has reached about step 6,500 (about 3.4B tokens, at roughly 0.5M tokens per step), a few percent of its 100B-token target. The rest needs more compute than one RTX 5070, so my college instructor has filed a request with the NSF's NAIRR Pilot for H100 time to finish it.
+**Ultra is finished.** It was trained from a random start on 100 billion tokens, from 4 to 20 December 2026, on Intel GPUs of a university research cluster, and then tuned for chat on 352,072 conversations.
 
-The details are in [maxgpt-ultra/](maxgpt-ultra/): [TECHNIQUES.md](maxgpt-ultra/TECHNIQUES.md) explains every technique and the reasoning behind it, and [docs/ab_2026-09-21/](maxgpt-ultra/docs/ab_2026-09-21/) has the A/B test. That folder's README and [PLAN.md](maxgpt-ultra/PLAN.md) are the original June plan, so some of their numbers (such as a 124M prototype) are out of date.
+| MaxGPT-Ultra, base model | language | math | code | all-around |
+|---|---:|---:|---:|---:|
+| at 20B tokens | 52.72 | 29.00 | 9.76 | 30.49 |
+| at 50B tokens | 55.56 | 42.46 | 10.37 | 36.13 |
+| **at 100B tokens** | **58.18** | **51.44** | **12.80** | **40.81** |
+
+Language is the average of five public tests, math is arithmetic and word problems, code is HumanEval, and all-around is the plain mean of the three. The chat model scores 58.94, 51.25, 14.63 and 41.61; the all-around difference is not claimed as a gain.
+
+- **What it can do:** hold a short conversation and answer simple questions. On language it is 6 to 10 points above GPT-2 XL, TinyLlama 1.1B and Pythia-1B, and level with or slightly behind two models AI2 trained at about the same size and token budget. Its data holds math and code and theirs is web text, so it is well ahead of both on those parts.
+- **What it cannot do:** it does not beat Gemma, Llama, Qwen or SmolLM2 at about this size. It is often wrong about facts, arithmetic and anything that takes several steps. It loses track of long conversations: on a sample of a 12-turn memory test it passed 18 of 186 checks.
+
+Every score, the five final tests, the training data and the limits are in [docs/final_results.md](maxgpt-ultra/docs/final_results.md).
+
+The details are in [maxgpt-ultra/](maxgpt-ultra/): [TECHNIQUES.md](maxgpt-ultra/TECHNIQUES.md) explains every technique and the reasoning behind it, and [docs/ab_2026-09-21/](maxgpt-ultra/docs/ab_2026-09-21/) has the A/B test. [PLAN.md](maxgpt-ultra/PLAN.md) there is the original June plan, so some of what it says (a 124M prototype, all training at home) is out of date.
 
 ---
 

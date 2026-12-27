@@ -1,25 +1,44 @@
 # MaxGPT-Ultra
 
-A from-scratch ~1.1B language model, trained at home on an RTX 5070, then
-instruction-tuned and given retrieval so it's genuinely usable. Built on a modern
-decoder architecture (RoPE · RMSNorm · SwiGLU · GQA), with a pause/play training GUI.
+A 1.09B-parameter language model trained from scratch on 100 billion tokens, then tuned for
+chat. Built on a modern decoder architecture (RoPE · RMSNorm · SwiGLU · GQA, plus QK-norm,
+attention gates, a value residual and depth-scaled norms), with its own tokenizer and training code.
 
-**Read [PLAN.md](PLAN.md) for the full design, decisions, and roadmap.**
+**Status, December 2026: finished.** Pretraining ran from 4 to 20 December 2026 on Intel GPUs of a
+university research cluster; the chat tuning was finished on 21 December.
 
-Develop here on the Mac; train on the Windows PC with the 5070 (pull from GitHub).
+## Results
+
+| | language | math | code | all-around |
+|---|---:|---:|---:|---:|
+| Base model, 20B tokens | 52.72 | 29.00 | 9.76 | 30.49 |
+| Base model, 50B tokens | 55.56 | 42.46 | 10.37 | 36.13 |
+| **Base model, 100B tokens** | **58.18** | **51.44** | **12.80** | **40.81** |
+| Chat model | 58.94 | 51.25 | 14.63 | 41.61 |
+
+It can hold a short conversation and answer simple questions. It is often wrong about facts, arithmetic
+and anything that takes several steps, and it loses track of long conversations. All scores, comparisons,
+the five final tests and the limits: [docs/final_results.md](docs/final_results.md). How the all-around
+score is defined: [docs/allround_score.md](docs/allround_score.md).
+
+## Where to read on
+- [TECHNIQUES.md](TECHNIQUES.md) - every technique, with the reason for it
+- [ACES.md](ACES.md) and [docs/aces_field_notes.md](docs/aces_field_notes.md) - how the run was done on the cluster
+- [PLAN.md](PLAN.md) - the original plan of June 2026 (one RTX 5070 at home); parts of it are out of date
 
 ## Layout
 - `model/` - the transformer (architecture, attention, blocks)
-- `tokenizer/` - 32k BPE tokenizer (train + load)
+- `tokenizer/` - 49k byte-level BPE tokenizer (train + load)
 - `data/` - dataset download, filtering, tokenization to memmapped shards
 - `train/` - training loop, WSD schedule, checkpoint/resume, autosave, logging
 - `eval/` - perplexity + benchmark + chat vibe-test harness
 - `posttrain/` - SFT and DPO
 - `rag/` - retrieval + web-search tool for inference
 - `gui/` - local pause/play training dashboard
-- `configs/` - `shakedown.yaml` (124M prototype) and `ultra.yaml` (~1.1B)
+- `configs/` - `ultra_h100.yaml` (the finished model's design) and `ultra_pvc.yaml` (the Intel cards it was trained on);
+  `shakedown.yaml` (the prototype) and `ultra.yaml` (the first plan, for the 5070)
 
-## Status - core stack built + CPU-tested
+## The parts and their tests
 - ✅ Model architecture (`model/`) - `scripts/smoke_test.py`
 - ✅ Tokenizer (`tokenizer/`) - `scripts/test_tokenizer.py`
 - ✅ Data pipeline (`data/`) + one-command `scripts/prepare_data.py` - `scripts/test_data.py`
@@ -29,11 +48,13 @@ Develop here on the Mac; train on the Windows PC with the 5070 (pull from GitHub
 - ✅ Post-training: SFT (`posttrain/sft_data.py`, `scripts/sft.py`) - `scripts/test_sft.py`; DPO (`posttrain/dpo.py`, `scripts/dpo.py`) - `scripts/test_dpo.py`; the builders of both data files - `scripts/test_chat_data.py`
 - ✅ Inference: RAG retriever + attachments + web tool + grounded chat (`rag/`) - `scripts/test_rag.py`
 - ✅ Chat-app tools: web search and an exact calculator, run by the app and read by the model (`rag/tools.py`, `rag/calc.py`, `rag/web.py`; switched on in `../webui/app.py`) - `scripts/test_tools.py`
-- ⏭ Remaining: execute the real pretraining (download → shakedown → 1B) on the 5070; then
-  reasoning data and GUI MFU/VRAM. (Web search is in the web UI since 12/12/2026. A tool-call loop,
-  where the model asks for a tool itself, is not planned: see the notes at the top of `rag/tools.py`.)
 
-### Run the real thing (on the 5070 box)
+DPO is built and tested, but the finished model has none: it was tried on the finished chat model and made it worse
+(final test 3). A tool-call loop, where the model asks for a tool itself, is not planned: see the notes at the top of
+`rag/tools.py`.
+
+### Run the pipeline on one GPU (the 5070 box)
+The finished run went through Slurm on the cluster instead: see [ACES.md](ACES.md).
 ```
 python scripts/prepare_data.py --config configs/shakedown.yaml      # download -> 49k tokenizer -> shards
 python gui/server.py --config configs/shakedown.yaml --data data/shards --out runs/shakedown
