@@ -69,6 +69,7 @@ class ModelSpec:
     approx_params: int = 0             # param count for the arch panel (no GPT-2 formula)
     system_prompt: str = ""            # the system message every conversation starts with (tells the model who it is)
     temperature: float = 0.8           # the temperature the slider moves to when this model is picked
+    max_new_tokens: int = 200          # the reply limit the slider moves to when this model is picked
 
 
 # Who the chat-tuned Ultra models are told they are. Their tuning data has thousands of chats that
@@ -249,12 +250,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         namespace="maxgpt_ultra",
         color="#EF4444",  # red
         blurb="flagship · 100B",
-        summary="~1.1B params · same modern arch as Mini · ~100B tokens · SFT+DPO+RAG",
+        summary="~1.1B params · same modern arch as Mini · 100B tokens · chat-tuned (SFT)",
         bullets=(
             "The flagship: ~1.1B params trained on ~100B tokens of FineWeb-Edu / Cosmopedia / code / math.",
             "Same modern architecture as MaxGPT-Mini, scaled ~10x. Built to be the first genuinely "
             "daily-usable model in the lineage.",
-            "Copy its finished checkpoint to maxgpt-ultra/models/ultra.pt (and its tokenizer) to load it here.",
+            "Its file: maxgpt-ultra/models/ultra.pt. The run finished on 12/20/2026 and the chat tuning on 12/21. "
+            "Chat-tuned only (SFT): preference tuning was tried and made it worse.",
         ),
         family="ultra",
         ckpt_candidates=(
@@ -267,8 +269,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         # the run's own model section: ultra.yaml alone lacks the attention gate, value residual and
         # norm scaling, and a weights file that carries no config of its own would not load with it
         config_yaml=ROOT / "maxgpt-ultra" / "configs" / "ultra_h100.yaml",
-        system_prompt=ULTRA_SYSTEM,
+        # the 100B is tuned on the same kind of chats as the 50B, so it starts with the line measured there;
+        # its own check kept both sentences (12/24/2026)
+        system_prompt=ULTRA_SYSTEM_50B,
         temperature=0.3,               # checked on the 20B model: at 0.8 a bare "Hi!" still drifted off, at 0.3 it never did
+        # measured 12/23/2026 on this model (186 replies at these settings): a limit of 200 cut 18 of them off
+        # mid-answer, 400 cuts 2 (a 488-token story and a story that loops at any limit)
+        max_new_tokens=400,
         approx_params=1_100_000_000,
     ),
 }
@@ -950,33 +957,36 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Sampling")
-    # The temperature follows the selection: when the picked model(s) change, the slider moves to the
-    # lowest temperature those models were checked at. It stays the user's to move afterwards.
+    # The temperature and the reply limit follow the selection: when the picked model(s) change, each slider
+    # moves to the lowest value those models were checked at. Both stay the user's to move afterwards.
     _picked = tuple(selected_models) if mode != "Chat" else ((selected_model,) if selected_model else ())
     if st.session_state.get("_temperature_for") != _picked or "temperature" not in st.session_state:
         st.session_state["_temperature_for"] = _picked
         st.session_state["temperature"] = min([MODEL_SPECS[n].temperature for n in _picked], default=0.8)
+    if st.session_state.get("_max_new_tokens_for") != _picked or "max_new_tokens" not in st.session_state:
+        st.session_state["_max_new_tokens_for"] = _picked
+        st.session_state["max_new_tokens"] = min([MODEL_SPECS[n].max_new_tokens for n in _picked], default=200)
     temperature        = st.slider("Temperature",        0.1, 1.5, step=0.05, key="temperature")
     top_k              = st.slider("Top-K",              1,   100, 50,  1,    key="top_k")
     repetition_penalty = st.slider("Repetition penalty", 1.0, 2.0, 1.2, 0.05, key="repetition_penalty")
-    max_new_tokens     = st.slider("Max new tokens",     50,  300, 200, 10,   key="max_new_tokens")
+    max_new_tokens     = st.slider("Max new tokens",     50,  600, step=10,   key="max_new_tokens")
 
-    # Snap-back for live demos. Same values as sample.py — these are the
-    # settings the models were tested against, so they're the "known good"
-    # baseline. Defined as an on_click callback so session_state is mutated
+    # Snap-back for live demos: back to the settings the picked model(s) were checked at, the same
+    # ones the sliders start on. Defined as an on_click callback so session_state is mutated
     # BEFORE the next render — Streamlit forbids modifying a widget's value
     # mid-render, but pre-render mutations are honored.
     def _reset_demo_defaults():
-        st.session_state["temperature"]        = 0.8
+        st.session_state["temperature"]        = min([MODEL_SPECS[n].temperature for n in _picked], default=0.8)
         st.session_state["top_k"]              = 50
         st.session_state["repetition_penalty"] = 1.2
-        st.session_state["max_new_tokens"]     = 200
+        st.session_state["max_new_tokens"]     = min([MODEL_SPECS[n].max_new_tokens for n in _picked], default=200)
 
     st.button(
         "Reset to demo defaults",
         on_click=_reset_demo_defaults,
         use_container_width=True,
-        help="Snaps sampling to temp 0.8 · top-k 50 · rep 1.2 · 200 tokens (the sample.py defaults).",
+        help="Snaps sampling back to what the picked model was checked at: its own temperature and reply limit, "
+             "top-k 50, rep 1.2.",
     )
 
     st.divider()
