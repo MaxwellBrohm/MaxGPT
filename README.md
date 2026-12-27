@@ -17,7 +17,7 @@ This is my CS final project. The goal was not to beat ChatGPT (a 235M model neve
 
 Same architecture, scaled about 10x from the first model to the last. Total training was roughly **28 exaFLOPs**, all on a single RTX 5070. For perspective, GPT-3 used about **10,000x more** compute.
 
-**Download and run them:** all four are on Hugging Face under Apache-2.0 ([MaxGPT-1](https://huggingface.co/MaxMillion404/MaxGPT-1), [MaxGPT-2](https://huggingface.co/MaxMillion404/MaxGPT-2), [MaxGPT-3](https://huggingface.co/MaxMillion404/MaxGPT-3), [MaxGPT-3.5](https://huggingface.co/MaxMillion404/MaxGPT-3.5)), each with the code to run it, and so is the Neo series' [MaxGPT-Mini](https://huggingface.co/MaxMillion404/MaxGPT-Mini) (113M, chat-tuned with SFT and DPO). **Training curves:** every run's loss, plotted from its own log, with the logs, in [docs/training/](docs/training/).
+**Download and run them:** all four are on Hugging Face under Apache-2.0 ([MaxGPT-1](https://huggingface.co/MaxMillion404/MaxGPT-1), [MaxGPT-2](https://huggingface.co/MaxMillion404/MaxGPT-2), [MaxGPT-3](https://huggingface.co/MaxMillion404/MaxGPT-3), [MaxGPT-3.5](https://huggingface.co/MaxMillion404/MaxGPT-3.5)), each with the code to run it, and so is the Neo series' [MaxGPT-Mini](https://huggingface.co/MaxMillion404/MaxGPT-Mini) (113M, chat-tuned with SFT and DPO). MaxGPT-Ultra is there too, also under Apache-2.0 and with the code to run it: the chat model ([MaxGPT-Ultra](https://huggingface.co/MaxMillion404/MaxGPT-Ultra)) and the base model ([MaxGPT-Ultra-base](https://huggingface.co/MaxMillion404/MaxGPT-Ultra-base)). **Training curves:** every run's loss, plotted from its own log, with the logs, in [docs/training/](docs/training/).
 
 ---
 
@@ -45,7 +45,7 @@ Language is the average of five public tests, math is arithmetic and word proble
 - **What it can do:** hold a short conversation and answer simple questions. On language it is 6 to 10 points above GPT-2 XL, TinyLlama 1.1B and Pythia-1B, and level with or slightly behind two models AI2 trained at about the same size and token budget. Its data holds math and code and theirs is web text, so it is well ahead of both on those parts.
 - **What it cannot do:** it does not beat Gemma, Llama, Qwen or SmolLM2 at about this size. It is often wrong about facts, arithmetic and anything that takes several steps. It loses track of long conversations: on a sample of a 12-turn memory test it passed 18 of 186 checks.
 
-Every score, the five final tests, the training data and the limits are in [docs/final_results.md](maxgpt-ultra/docs/final_results.md).
+Every score, the five final tests, the training data and the limits are in [docs/final_results.md](maxgpt-ultra/docs/final_results.md). The weights and the code to run them are on Hugging Face: [MaxGPT-Ultra](https://huggingface.co/MaxMillion404/MaxGPT-Ultra) (the chat model) and [MaxGPT-Ultra-base](https://huggingface.co/MaxMillion404/MaxGPT-Ultra-base) (the base model).
 
 The details are in [maxgpt-ultra/](maxgpt-ultra/): [TECHNIQUES.md](maxgpt-ultra/TECHNIQUES.md) explains every technique and the reasoning behind it, and [docs/ab_2026-09-21/](maxgpt-ultra/docs/ab_2026-09-21/) has the A/B test. [PLAN.md](maxgpt-ultra/PLAN.md) there is the original June plan, so some of what it says (a 124M prototype, all training at home) is out of date.
 

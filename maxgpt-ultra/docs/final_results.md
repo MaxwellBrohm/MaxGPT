@@ -3,6 +3,10 @@
 Written on 27 December 2026. The model is finished: pretraining ended on 20 December, chat tuning on 21 December, and
 the last of five final tests was read on 23 December. None of the five changed the model.
 
+The weights and the code to run them are on Hugging Face under Apache-2.0:
+[MaxGPT-Ultra](https://huggingface.co/MaxMillion404/MaxGPT-Ultra) (the chat model) and
+[MaxGPT-Ultra-base](https://huggingface.co/MaxMillion404/MaxGPT-Ultra-base) (the base model).
+
 ## The model
 
 | | |

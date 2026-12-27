@@ -7,6 +7,10 @@ attention gates, a value residual and depth-scaled norms), with its own tokenize
 **Status, December 2026: finished.** Pretraining ran from 4 to 20 December 2026 on Intel GPUs of a
 university research cluster; the chat tuning was finished on 21 December.
 
+**Download:** the weights, the code to run them and the model cards are on Hugging Face under
+Apache-2.0: [MaxGPT-Ultra](https://huggingface.co/MaxMillion404/MaxGPT-Ultra) (the chat model) and
+[MaxGPT-Ultra-base](https://huggingface.co/MaxMillion404/MaxGPT-Ultra-base) (the base model).
+
 ## Results
 
 | | language | math | code | all-around |
