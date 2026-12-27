@@ -957,3 +957,55 @@ of the other cards in the same job means the card is being kept waiting.
 - Scoring a checkpoint on five benchmark test sets (19,472 questions) took 24 minutes on one
   card for two checkpoints, and such a job started within seconds.
 - A one-page version of these notes for someone new: [aces_quick_start.md](aces_quick_start.md).
+
+### Additions, 9 Dec 2026
+
+- **A job over two nodes can hang before its first step, and it depends on which two nodes.**
+  Eight cards over two `no_xelink` nodes worked twice on ac034 + ac102 (7 and 8 Dec). On 9 Dec the
+  same job on ac039 + ac102 never got past the first barrier: every one of its 8 processes sat in
+  oneCCL's set-up of the group (`ccl_comm::create_topo_subcomms`, `atl_ofi_comm::allgatherv`,
+  inside `libpsm3-fi`), found with `py-spy dump --native` through `srun --jobid=<job> --overlap`.
+  Both nodes showed the same network (one InfiniBand port, active, 200 Gb/s). An hour later the
+  same job on ac101 + ac102 passed its check in 126 seconds and trained at 62,000 to 64,000
+  tokens per second. Same symptom as the four 2-card nodes of 8 Dec. Cause not found.
+  Rule: a job over several nodes proves itself on the side before it takes over anything
+  (`MAXGPT_DRYRUN_STEPS=2` in `slurm/pretrain_chain.sbatch`: the trial hung, the run it was
+  meant to take over kept training), and a pair that hung is left out the next time
+  (`MAXGPT_EXCLUDE_ALSO=<node>` in front of `queue_run.sh`).
+- **What a hand-over can cost on shared nodes.** When the two-day job on the two linked nodes
+  ended, two short jobs of other users were ahead of its successor (17 and 2 minutes). In those
+  minutes a CPU job took cores on one node and a one-card job a card on the other, so the
+  successor, which needs both nodes whole, could not start; three hours later staff took one of
+  the nodes out for testing. The run spent 36 minutes idle and 4.5 hours on four `gen4_fabric`
+  cards at 33,000 tokens per second. The site does not reserve nodes on request as a rule; it
+  offered to consider it once node failures were affecting a deadline.
+- Maintenance windows are Slurm reservations: `scontrol show res` lists them days ahead. A job
+  whose time limit reaches into one cannot start on those nodes, so a two-day job loses them two
+  days before the window. Look before planning a long job.
+- The four-card `gen4_fabric` node ac012 gave 32,000 to 33,900 tokens per second, the same as
+  ac013 on 6 Dec.
+
+### Additions, 10 Dec 2026
+
+- **A reservation is used by attaching jobs to it, one by one.** The help desk reserved two nodes for our
+  user. A job that was already waiting took them with `scontrol update JobId=<id> ReservationName=<name>` and
+  started within seconds. A job without that setting cannot use reserved nodes, so a link that queues its own
+  successor has to give the successor the reservation as well, and a time limit that ends before the
+  reservation does: a job whose limit runs past the end of its reservation stays in line.
+- **Reserved cards still count toward the 20 one user may hold.** The hand-over onto the reserved nodes needs
+  the old and the new link running side by side for some minutes; other jobs of ours had to pause for it
+  (`scancel --signal=USR1 --batch <id>` asks a job that traps the signal to checkpoint and stop).
+- **A job whose time limit runs into a maintenance window of its node never starts there.** `scontrol show
+  res` lists the windows. A two-day job stops being startable on a node two days before its window. Give such
+  a link a limit that ends before the window (`queue_run.sh` takes `<cards>@<limit>`).
+- **Two links worth the same: the newcomer takes the run over.** An 8-card link on one node (66,000 tokens a
+  second) took the run from an 8-card link over two unlinked nodes (68,700) the moment its node came free.
+  Where one kind should keep the run, give it the higher worth (`MAXGPT_PVC_WEIGHT`).
+- **Never move the start of a waiting job that may already start (16 Dec 2026).** `scontrol update JobId=<id>
+  StartTime=<any time>` takes the job out of the line until that time and also sets its waiting credit
+  (`AccrueTime`) back to zero. Our ending link used to push the waiting one back by five minutes; another job,
+  ranked well below ours, got onto one of the two nodes 30 seconds after they came free. `scontrol show job <id>`
+  tells the two cases apart: `EligibleTime` in the past means it may start, so leave it alone; a parked job shows
+  a time ahead and `AccrueTime=Unknown`.
+- **`/tmp` is not shared between the login nodes.** A file copied to `/tmp` with `scp` was not there for the
+  `ssh` that followed, which had landed on another login node. Use the project space or scratch.
