@@ -219,4 +219,10 @@ For the four Classic models, which were my CS final, I wrote and understand ever
 
 ---
 
+## License
+
+This repository is released under the Apache License 2.0 (see [LICENSE](LICENSE)), the same license as the model weights on Hugging Face. The training datasets are not in this repository and keep their own licenses and terms.
+
+---
+
 *Built by Max, 2026.*
