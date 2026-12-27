@@ -54,8 +54,8 @@ Models of up to 1.3B parameters are run in 32-bit floats, larger ones in 16-bit.
   The code part had not been run on any model when this was written.
 - Equal thirds is a choice. Someone who cares only about reading tests, or only about code, should read that part
   alone.
-- The arithmetic sums are written by this project (the generator and its seed are in the repository, so anyone
-  can rebuild the exact questions). SVAMP and HumanEval are public test sets.
+- The arithmetic sums are written by this project. (Corrected on 27 December 2026: this line used to say that the
+  generator and its seed are in the repository. They are not there yet.) SVAMP and HumanEval are public test sets.
 - HumanEval has been public since 2021 and copies of it sit in code repositories, so a model trained on code may
   have seen some of it. Next to the pass rate the project therefore also reports how well each model predicts
   Python files written for this project in 2026, which none of the models was trained on (bits per byte, lower is
@@ -87,5 +87,8 @@ HumanEval form, with the prompt's last line break left on. It passes 0 of 164 pr
 standard form 154 of its 164 answers are not valid Python (70 of them open with another `>>>` example from the
 description) and the other 10 run and fail the tests.
 
-Not checked yet: whether a comparison model that does pass problems scores differently in the standard form.
-SmolLM2 1.7B is the only such model so far. When that check is run, its result is added here.
+The same check on a comparison model that does pass problems, run on 15 December 2026. SmolLM2 1.7B is the only such
+model so far. In the standard form it passes 0 of 164 problems, against 42 of 164 (25.6%) without the line break. It
+wrote no function body for any of them: 54 answers end at once, and 110 open with a line break and go on at the left
+margin, outside the function. So the choice of form, made for Ultra's tokenizer, is no disadvantage for this model: it
+is the form in which it can answer at all.
